@@ -24,7 +24,7 @@ Usage:
   packforai <file-or-url> [options]
 
 Options:
-  --ocr           Force OCR for scanned / image-only PDFs (Pro).
+  --ocr           Force OCR for scanned / image-only PDFs (paid plans: Pro, Scale, Day Pass).
   --full          Return the full document.md instead of the compact version.
   -o, --out FILE  Write the Markdown to FILE instead of stdout.
   -h, --help      Show this help.
