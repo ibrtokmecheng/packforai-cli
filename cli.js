@@ -11,8 +11,10 @@
  *   packforai https://example.com/spec.docx -o spec.md
  *   packforai scan.pdf --ocr
  */
-import { readFile, writeFile } from "node:fs/promises";
-import { basename } from "node:path";
+import { writeFile } from "node:fs/promises";
+import { InputRejectedError } from "./document-rules.js";
+import { readLocalDocument } from "./local-file.js";
+import { downloadDocument } from "./remote-file.js";
 import { formatTokenSummary } from "./token-summary.js";
 
 const API_BASE = process.env.PACKFORAI_BASE_URL ?? "https://packforai.com/api/v1";
@@ -23,6 +25,10 @@ const HELP = `packforai — convert documents to clean, AI-ready Markdown
 Usage:
   packforai <file-or-url> [options]
 
+The input is a PDF, DOCX, PPTX, XLSX, CSV or JSON file, or the public https://
+URL of one. It is uploaded to PackForAI. Hidden files and folders, app data
+folders and local or private network addresses are refused.
+
 Options:
   --ocr           Force OCR for scanned / image-only PDFs (paid plans: Pro, Scale, Day Pass).
   --full          Return the full document.md instead of the compact version.
@@ -30,9 +36,11 @@ Options:
   -h, --help      Show this help.
 
 Environment:
-  PACKFORAI_API_KEY   Your PackForAI API key (required). Get one at
-                      https://packforai.com/account (every plan, the free
-                      plan included: 3 conversions a day).
+  PACKFORAI_API_KEY       Your PackForAI API key (required). Get one at
+                          https://packforai.com/account (every plan, the free
+                          plan included: 3 conversions a day).
+  PACKFORAI_ALLOWED_DIRS  Only read files in these folders (optional). Absolute
+                          folders, separated by : (or ; on Windows).
 `;
 
 function parseArgs(argv) {
@@ -58,17 +66,22 @@ function isUrl(value) {
   return /^https?:\/\//i.test(value);
 }
 
-async function loadInput(input) {
-  if (isUrl(input)) {
-    const res = await fetch(input);
-    if (!res.ok) fail(`could not fetch URL: ${res.status} ${res.statusText}`);
-    const name = decodeURIComponent(new URL(input).pathname.split("/").filter(Boolean).at(-1) ?? "document");
-    return { bytes: new Uint8Array(await res.arrayBuffer()), filename: name };
-  }
+function filenameFromUrl(url) {
   try {
-    return { bytes: new Uint8Array(await readFile(input)), filename: basename(input) };
+    return decodeURIComponent(new URL(url).pathname.split("/").filter(Boolean).at(-1) ?? "document");
+  } catch {
+    return "document";
+  }
+}
+
+// Checks the input and reads the document bytes. Anything refused here ends the process before the upload.
+async function loadInput(input) {
+  try {
+    if (isUrl(input)) return { bytes: await downloadDocument(input), filename: filenameFromUrl(input) };
+    return await readLocalDocument(input, { allowedDirs: process.env.PACKFORAI_ALLOWED_DIRS });
   } catch (error) {
-    fail(`could not read file "${input}": ${error instanceof Error ? error.message : String(error)}`);
+    if (error instanceof InputRejectedError) fail(error.message);
+    fail(`could not read the document: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

@@ -1,0 +1,163 @@
+// Runs cli.js as its own process against a local stand-in for the PackForAI API. No real key and no internet.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const SECRET = "top-secret-content";
+
+async function listen(t, handler) {
+  const server = http.createServer(handler);
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => server.close());
+  return server.address().port;
+}
+
+async function setup(t) {
+  const requests = [];
+  const uploads = [];
+  const apiPort = await listen(t, (req, res) => {
+    const chunks = [];
+    requests.push(`${req.method} ${req.url}`);
+    req.on("data", (chunk) => chunks.push(chunk)).on("end", () => {
+      if (req.method === "POST") uploads.push(Buffer.concat(chunks).toString());
+      const body = req.method === "POST"
+        ? { id: "job1" }
+        : { status: "completed", markdown: "# Hello", tokens: { actualOriginal: 100, actualCompact: 80, sizeChangePercent: -20 } };
+      res.writeHead(200, { "content-type": "application/json", connection: "close" }).end(JSON.stringify(body));
+    });
+  });
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), "packforai-cli-")));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const appData = path.join(dir, process.platform === "win32" ? "AppData" : "Library", "Some App");
+  for (const folder of [appData, path.join(dir, ".aws"), path.join(dir, "docs")]) await mkdir(folder, { recursive: true });
+  await writeFile(path.join(dir, "docs", "report.pdf"), "document");
+  for (const file of [path.join(dir, ".secret.json"), path.join(dir, ".aws", "keys.json"), path.join(appData, "x.json"), path.join(dir, "id_rsa")]) {
+    await writeFile(file, SECRET);
+  }
+  await symlink(path.join(dir, "id_rsa"), path.join(dir, "docs", "link.pdf"));
+
+  const run = (args, env = {}, nodeArgs = []) =>
+    new Promise((done) => {
+      const child = spawn(process.execPath, [...nodeArgs, path.join(here, "cli.js"), ...args], {
+        cwd: dir,
+        timeout: 30_000,
+        env: { PACKFORAI_API_KEY: "fake-key-for-tests", PACKFORAI_BASE_URL: `http://127.0.0.1:${apiPort}`, HOME: dir, USERPROFILE: dir, ...env }
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (data) => (stdout += data));
+      child.stderr.on("data", (data) => (stderr += data));
+      child.on("close", (code) => done({ code, stdout, stderr }));
+    });
+  return { dir, appData, apiPort, requests, uploads, run };
+}
+
+test("a refused input exits with 1, prints only the reason and never reaches the API", async (t) => {
+  const { dir, appData, apiPort, requests, run } = await setup(t);
+  const inDir = (...parts) => path.join(dir, ...parts);
+  const cases = [
+    ["/etc/hosts", /Unsupported file type/],
+    [dir, /Unsupported file type/],
+    [inDir("missing.pdf"), /not found/],
+    [inDir(".secret.json"), /hidden/],
+    [".secret.json", /hidden/], // relative to the working folder
+    [inDir(".aws", "keys.json"), /hidden/],
+    [inDir(".aws", "keys.json"), /hidden/, { PACKFORAI_ALLOWED_DIRS: dir }],
+    [inDir("docs", "link.pdf"), /Unsupported file type/],
+    [inDir("docs", "report.pdf"), /outside the folders listed/, { PACKFORAI_ALLOWED_DIRS: inDir(".aws") }],
+    [`http://127.0.0.1:${apiPort}/x.pdf`, /Only https/],
+    ["http://docs.invalid/x.pdf", /Only https/],
+    [`https://127.0.0.1:${apiPort}/x.pdf`, /public internet address/],
+    ["HTTPS://LOCALHOST/x.pdf", /public internet address/],
+    ["https://169.254.169.254/x.json", /public internet address/],
+    ["https://user:pw@docs.invalid/x.pdf", /user name or password/],
+    ["file:///etc/hosts", /not found/] // not a web address, so it is taken as a (missing) file name
+  ];
+  if (process.platform !== "linux") cases.push([path.join(appData, "x.json"), /where apps keep their data/]); // Linux has no such folder
+  if (process.platform !== "win32") {
+    execFileSync("mkfifo", [inDir("pipe.pdf")]); // opening a pipe would wait forever
+    cases.push([inDir("pipe.pdf"), /regular file/]);
+  }
+  await Promise.all(cases.map(async ([input, reason, env]) => {
+    const { code, stdout, stderr } = await run([input, "-o", inDir("out.md")], env);
+    assert.equal(code, 1, input);
+    assert.equal(stdout, "", input);
+    assert.match(stderr, /^packforai: [^\n]+\n$/, input);
+    assert.match(stderr, reason, input);
+    assert.ok(!stderr.includes(SECRET) && !stderr.includes("Converting"), input);
+  }));
+  assert.deepEqual(requests, []);
+  await assert.rejects(readFile(inDir("out.md")), { code: "ENOENT" });
+});
+
+test("there is no option that skips the checks", async (t) => {
+  const { requests, run } = await setup(t);
+  for (const option of ["--allow", "--force", "--insecure"]) {
+    const { code, stdout, stderr } = await run([".secret.json", option]);
+    assert.deepEqual([code, stdout, stderr], [1, "", `packforai: Unexpected argument: ${option}\n`]);
+  }
+  assert.deepEqual(requests, []);
+});
+
+test("an accepted file keeps the output format, on stdout and with -o", async (t) => {
+  const { dir, requests, uploads, run } = await setup(t);
+  const file = path.join(dir, "docs", "report.pdf");
+  assert.deepEqual(await run([file]), {
+    code: 0,
+    stdout: "# Hello\n",
+    stderr: 'Converting "report.pdf"...\nDone: 100 to 80 tokens (20% fewer).\n'
+  });
+  assert.deepEqual(requests, ["POST /convert", "GET /jobs/job1"]);
+  assert.match(uploads[0], /filename="report\.pdf"[^]*\r\n\r\ndocument\r\n/);
+
+  const out = path.join(dir, "out.md");
+  assert.deepEqual(await run(["docs/report.pdf", "--full", "-o", out], { PACKFORAI_ALLOWED_DIRS: path.join(dir, "docs") }), {
+    code: 0,
+    stdout: "",
+    stderr: `Converting "report.pdf"...\nDone: 100 to 80 tokens (20% fewer).\nWrote ${out}\n`
+  });
+  assert.equal(await readFile(out, "utf8"), "# Hello");
+  assert.equal(requests.at(-1), "GET /jobs/job1?format=full");
+});
+
+test("an accepted URL is downloaded, named after its path and uploaded", async (t) => {
+  const { dir, uploads, run } = await setup(t);
+  const hostPort = await listen(t, (_req, res) => res.writeHead(200, { connection: "close" }).end("downloaded"));
+  // Loaded before cli.js: names resolve to a public address, and an address the CLI has approved leads to the server above.
+  const preload = path.join(dir, "fake-internet.cjs");
+  await writeFile(preload, `
+    const http = require("node:http"), https = require("node:https"), dns = require("node:dns");
+    dns.lookup = (_host, _options, callback) => callback(null, [{ address: "93.184.216.34", family: 4 }]);
+    https.request = (url, { agent, lookup, ...options }, onResponse) => http.request("http://" + url.host + url.pathname, {
+      ...options, port: ${hostPort},
+      lookup: (host, o, callback) => lookup(host, o, (error) =>
+        error ? callback(error) : o.all ? callback(null, [{ address: "127.0.0.1", family: 4 }]) : callback(null, "127.0.0.1", 4))
+    }, onResponse);
+    require("node:module").syncBuiltinESMExports();
+  `);
+  const results = await Promise.all([["/files/My%20report.pdf", "My report.pdf"], ["/bad%zz.pdf", "document"]].map(async ([url, name]) => {
+    const { code, stdout, stderr } = await run([`https://docs.example.com${url}`], {}, ["--require", preload]);
+    assert.equal(stderr, `Converting "${name}"...\nDone: 100 to 80 tokens (20% fewer).\n`);
+    return [code, stdout];
+  }));
+  assert.deepEqual(results, [[0, "# Hello\n"], [0, "# Hello\n"]]);
+  assert.equal(uploads.length, 2);
+  for (const upload of uploads) assert.match(upload, /\r\n\r\ndownloaded\r\n/);
+});
+
+test("--help names the setting; the package lists every module", async (t) => {
+  const { run } = await setup(t);
+  const { code, stdout } = await run(["--help"]);
+  assert.equal(code, 0);
+  assert.match(stdout, /PACKFORAI_ALLOWED_DIRS/);
+  assert.match(stdout, /https:\/\//);
+  const { files } = JSON.parse(await readFile(path.join(here, "package.json"), "utf8"));
+  const modules = (await readdir(here)).filter((name) => name.endsWith(".js"));
+  assert.deepEqual(files.filter((name) => name.endsWith(".js")).sort(), modules.sort());
+});

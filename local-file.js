@@ -1,0 +1,183 @@
+import { constants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { homedir, userInfo } from "node:os";
+import path from "node:path";
+import {
+  InputRejectedError,
+  MAX_DOCUMENT_BYTES,
+  SUPPORTED_EXTENSIONS,
+  SUPPORTED_TYPES_TEXT,
+  tooLargeMessage
+} from "./document-rules.js";
+
+// The setting can be given on the command line, so an assistant could write it too. The decision is the user's.
+const LEAVE_TO_USER = "An assistant running this command should report the refusal and leave that decision to the user.";
+
+export function hasSupportedExtension(file) {
+  return SUPPORTED_EXTENSIONS.includes(path.extname(file).slice(1).toLowerCase());
+}
+
+/**
+ * True for a Windows network or device path (`\\server\share\...`, `//server/share/...`). Only looks at the text: on
+ * Windows, merely checking whether such a file exists already connects to the server it names.
+ */
+export function isWindowsNetworkPath(input, platform = process.platform) {
+  return platform === "win32" && /^[\\/]{2}/.test(input);
+}
+
+/**
+ * The path parts of `file` below `dir` (none if they are the same), or null when `file` is not in `dir`. Compares whole
+ * parts and returns the parts of `file` as they are written, so a name is never cut short: letters whose lower-case
+ * form is longer (such as the Turkish `İ`) must not shift where a part like `.aws` begins.
+ */
+export function partsBelow(dir, file, platform = process.platform) {
+  const windows = platform === "win32";
+  const flavor = windows ? path.win32 : path.posix;
+  const split = (value) => flavor.normalize(value).split(flavor.sep).filter(Boolean);
+  const same = (a, b) => (windows ? a.toLowerCase() === b.toLowerCase() : a === b);
+  const dirParts = split(dir);
+  const fileParts = split(file);
+  if (fileParts.length < dirParts.length || !dirParts.every((part, index) => same(part, fileParts[index]))) return null;
+  return fileParts.slice(dirParts.length);
+}
+
+/** The folder in the home folder where apps keep their data, on the systems that have one. */
+function appDataFolder(platform) {
+  return platform === "darwin" ? "Library" : platform === "win32" ? "AppData" : null;
+}
+
+/**
+ * The user's home folder, or null if it cannot be found. `homedir()` trusts the HOME variable, which can be empty or
+ * not a full path; the system's own user record is asked then.
+ */
+export function homeFolder(fromEnv = homedir(), fromSystem = () => userInfo().homedir) {
+  if (path.isAbsolute(fromEnv)) return fromEnv;
+  try {
+    const home = fromSystem();
+    return path.isAbsolute(home) ? home : null;
+  } catch {
+    return null; // some accounts have no user record, for example in a container
+  }
+}
+
+/**
+ * Why a file must not be read because of where it is, or null if its place is fine. `root` is the folder from
+ * PACKFORAI_ALLOWED_DIRS that contains the file. Listing a protected folder, or one inside it, opens it; listing a
+ * folder above it (such as the home folder) does not. All paths must be real paths.
+ */
+export function protectedPlace(file, home, root, platform = process.platform) {
+  const parts = root === null ? file.split(platform === "win32" ? "\\" : "/") : (partsBelow(root, file, platform) ?? []);
+  if (parts.some((part) => part.startsWith("."))) return "hidden or inside a hidden folder (a name starting with a dot)";
+
+  // Apps keep settings, sessions and keys here, for example the keys in Claude Desktop's own configuration.
+  const folder = appDataFolder(platform);
+  if (!folder) return null;
+  const appData = `${withoutDataVolume(home, platform)}/${folder}`;
+  const isBelow = (dir) => Boolean(partsBelow(dir, withoutDataVolume(file, platform), platform)?.length);
+  if (!isBelow(appData)) return null;
+  // Ordinary documents live here too: iCloud Drive (with the iCloud folders of apps) and other cloud drives on macOS,
+  // the temporary folder on Windows.
+  const open = platform === "darwin" ? ["Mobile Documents", "CloudStorage"] : ["Local/Temp"];
+  if (open.some((dir) => isBelow(`${appData}/${dir}`))) return null;
+  if (root !== null && partsBelow(appData, withoutDataVolume(root, platform), platform)) return null;
+  return `inside the ${folder} folder, where apps keep their data`;
+}
+
+// macOS shows the same folders under a second name, which realpath() does not turn into the usual one.
+function withoutDataVolume(file, platform) {
+  return platform === "darwin" ? file.replace(/^\/System\/Volumes\/Data(?=\/)/, "") : file;
+}
+
+/**
+ * Reads a local document after checking it. Every check on the file runs on its real path, so a symbolic link is judged
+ * by the file it points to. `allowedDirs` is the raw PACKFORAI_ALLOWED_DIRS value; unset or blank means no folder list.
+ */
+export async function readLocalDocument(
+  input,
+  { allowedDirs, maxBytes = MAX_DOCUMENT_BYTES, home = homeFolder(), platform = process.platform } = {}
+) {
+  if (isWindowsNetworkPath(input, platform)) {
+    throw new InputRejectedError("Network paths are not read. Use a mapped drive letter instead, such as Z:\\report.pdf.");
+  }
+
+  let file;
+  try {
+    file = await realpath(path.resolve(input));
+  } catch {
+    throw new InputRejectedError("The file was not found or cannot be accessed. Check the path.");
+  }
+
+  // Without a folder list there is one candidate: no root.
+  const roots = allowedDirs?.trim() ? await listedFoldersContaining(file, allowedDirs, platform) : [null];
+  if (!roots.length) {
+    throw new InputRejectedError(
+      "This file is outside the folders listed in PACKFORAI_ALLOWED_DIRS, so it was not read. To allow it, the user " +
+        "can add its folder to that setting (absolute folders; ~ is not expanded). " +
+        LEAVE_TO_USER
+    );
+  }
+  if (home === null && appDataFolder(platform)) {
+    // Without the home folder, app data cannot be told apart from documents, so nothing is read.
+    const variable = platform === "win32" ? "USERPROFILE" : "HOME";
+    throw new InputRejectedError(
+      `This computer's home folder could not be found (the ${variable} variable is empty or not a full path), so the ` +
+        `file could not be checked and was not read. Set ${variable} to your home folder and try again.`
+    );
+  }
+  const realHome = home === null ? "" : await realpath(home).catch(() => home);
+  const problems = roots.map((root) => protectedPlace(file, realHome, root, platform));
+  if (problems.every((problem) => problem !== null)) {
+    throw new InputRejectedError(
+      `This file is ${problems[0]}, so it was not read. Such places often hold keys and settings. To allow it, ` +
+        "the user can list the hidden or app data folder itself in PACKFORAI_ALLOWED_DIRS. That setting limits reading " +
+        "to only the folders it lists, so document folders must be listed there too. " +
+        LEAVE_TO_USER
+    );
+  }
+
+  if (!hasSupportedExtension(file)) {
+    throw new InputRejectedError(`Unsupported file type. The input must be a ${SUPPORTED_TYPES_TEXT} file.`);
+  }
+
+  // Checked before opening, because opening a pipe or a device can block or have side effects.
+  if (!(await lstat(file)).isFile()) throw notRegularFile();
+
+  // From here on the open handle is used, so replacing the file with a link cannot redirect the read.
+  const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) throw notRegularFile();
+    if (stats.size > maxBytes) throw new InputRejectedError(tooLargeMessage(maxBytes));
+
+    // Reads at most the size that was checked, even if the file grows meanwhile.
+    const buffer = Buffer.alloc(stats.size);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    return { bytes: buffer.subarray(0, length), filename: path.basename(file) };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function listedFoldersContaining(file, allowedDirs, platform) {
+  const roots = [];
+  for (const entry of allowedDirs.split(path.delimiter)) {
+    const dir = entry.trim();
+    if (!path.isAbsolute(dir)) continue;
+    try {
+      const root = await realpath(dir);
+      if (partsBelow(root, file, platform)?.length) roots.push(root);
+    } catch {
+      // A folder that does not exist allows nothing.
+    }
+  }
+  return roots;
+}
+
+function notRegularFile() {
+  return new InputRejectedError("The input must be a regular file, not a folder or a device.");
+}
