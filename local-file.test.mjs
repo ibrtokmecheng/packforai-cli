@@ -70,6 +70,10 @@ test("refuses hidden files and anything inside hidden folders", async () => {
   await refused(at("docs/../.hidden/deep/creds.json"), /hidden/);
   assert.match(protectedPlace("C:\\Users\\me\\.aws\\x.json", "C:\\Users\\me", null, "win32"), /hidden/);
   assert.equal(protectedPlace("/Users/me/v1.2/report.final.pdf", "/Users/me", null, "darwin"), null);
+  // Characters that are not shown do not count: some file systems skip them and open the hidden file itself.
+  assert.match(protectedPlace("/Users/me/\u200c.zshrc", "/Users/me", null, "darwin"), /hidden/);
+  assert.match(protectedPlace("/Users/me/\u202e\ufeff.aws/keys.json", "/Users/me", "/Users/me", "darwin"), /hidden/);
+  assert.equal(protectedPlace("/Users/me/docs/a\u200cb.pdf", "/Users/me", null, "darwin"), null);
 });
 
 test("judges a symbolic link by the file it points to", async () => {

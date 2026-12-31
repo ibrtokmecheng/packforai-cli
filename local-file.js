@@ -67,7 +67,7 @@ export function homeFolder(fromEnv = homedir(), fromSystem = () => userInfo().ho
  */
 export function protectedPlace(file, home, root, platform = process.platform) {
   const parts = root === null ? file.split(platform === "win32" ? "\\" : "/") : (partsBelow(root, file, platform) ?? []);
-  if (parts.some((part) => part.startsWith("."))) return "hidden or inside a hidden folder (a name starting with a dot)";
+  if (parts.some(startsWithDot)) return "hidden or inside a hidden folder (a name starting with a dot)";
 
   // Apps keep settings, sessions and keys here, for example the keys in Claude Desktop's own configuration.
   const folder = appDataFolder(platform);
@@ -81,6 +81,12 @@ export function protectedPlace(file, home, root, platform = process.platform) {
   if (open.some((dir) => isBelow(`${appData}/${dir}`))) return null;
   if (root !== null && partsBelow(appData, withoutDataVolume(root, platform), platform)) return null;
   return `inside the ${folder} folder, where apps keep their data`;
+}
+
+// Characters that are not shown do not count: some file systems (HFS+ on macOS) skip them when they look a name up, so
+// a name with one in front of its dot opens the hidden file itself.
+function startsWithDot(name) {
+  return name.replace(/\p{Default_Ignorable_Code_Point}/gu, "").startsWith(".");
 }
 
 // macOS shows the same folders under a second name, which realpath() does not turn into the usual one.

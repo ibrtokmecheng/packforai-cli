@@ -78,7 +78,7 @@ export PACKFORAI_ALLOWED_DIRS="/Users/you/Documents:/Users/you/Downloads"
 **Output file (`-o`)**
 
 - The file named with `-o` follows the same place rules as a local input file. It is refused if it is hidden or inside a hidden folder (such as `~/.zshrc` or `.git/config`), if it is in an app data folder (with the same three exceptions), if it is a Windows network path, or if it is outside the folders in `PACKFORAI_ALLOWED_DIRS` when that is set.
-- Symbolic links are followed, and the rules apply to the real file and to every link on the way to it. A link in a hidden or app data folder is refused even if it leads to a file in an ordinary folder. A link to a file that does not exist is refused too.
+- Symbolic links are followed, and the rules apply to the real file. The hidden and app data rules also apply to every link on the way to it: a link in a hidden or app data folder is refused even if it leads to a file in an ordinary folder. A link to a file that does not exist is refused too.
 - The output file is checked before the document is read, downloaded or uploaded, so a refused output file uses no conversion. It is checked again just before it is written.
 - The rules are about the place only. Any file type is accepted, and an existing file in an ordinary folder is overwritten.
 

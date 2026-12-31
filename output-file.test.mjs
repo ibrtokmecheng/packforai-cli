@@ -3,7 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } fro
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
-import { OutputRejectedError, resolveOutputFile, writeOutputFile, writeWithoutFollowing } from "./output-file.js";
+import { listedName, outputPath, OutputRejectedError, resolveOutputFile, writeOutputFile, writeWithoutFollowing } from "./output-file.js";
 
 let root;
 const at = (...parts) => path.join(root, ...parts);
@@ -63,6 +63,34 @@ test("refuses a hidden file and anything inside a hidden folder, new or existing
   await refused(at(".hidden/deep/new.md"), /leave that decision to the user/);
   await refused(at(".hidden/deep/new.md"), /^(?!.*\b(copy|move)\b)/i); // no hint on how to get around it
   await refused(at("docs/../.hidden/deep/new.md"), /hidden/);
+  // Characters that are not shown do not make a name less hidden: some file systems skip them and open the hidden file.
+  for (const unseen of ["\u200c", "\u200d", "\ufeff", "\u202e\u200b"]) {
+    await refused(at(`${unseen}.zshrc`), /hidden/);
+    await refused(at(`docs/${unseen}.new.md`), /hidden/);
+    await refused(at(`${unseen}.linked-rc`), /hidden/);
+  }
+  assert.equal(await resolveOutputFile(at("docs/a\u200cb.md")), at("docs/a\u200cb.md")); // not in front of a dot
+});
+
+test("a file or a link is judged under the name its folder lists, whatever name opens it", async () => {
+  assert.equal(await listedName(at("docs"), "old.md"), "old.md");
+  await assert.rejects(listedName(at("docs"), "missing.md"), { code: "ENOENT" });
+  // A name that opens something the folder does not list is never passed on as it was given.
+  await assert.rejects(listedName(at("docs"), "."), (error) => error instanceof OutputRejectedError && /could not be found in its folder/.test(error.message));
+  assert.deepEqual(await outputPath(at("docs/via-rc.md")), { target: at("dotfiles/zshrc"), links: [at("docs/via-rc.md"), at(".linked-rc")] });
+  assert.deepEqual(await outputPath(at("cfg/fish/new.fish")), { target: at("dotfiles/fish/new.fish"), links: [at("cfg"), at(".hidden/fish")] });
+  // Where the system takes another letter case for the same name.
+  if (!(await lstat(at("DOCS/OLD.MD")).catch(() => null))) return;
+  assert.equal(await listedName(at("docs"), "OLD.MD"), "old.md");
+  assert.equal(await listedName(root, "DOTFILES"), "dotfiles");
+  assert.equal(await listedName(root, ".LINKED-RC"), ".linked-rc");
+  assert.equal(await resolveOutputFile(at("DOCS/OLD.MD")), at("docs/old.md"));
+  assert.equal(await resolveOutputFile(at("docs/LINK-OK.MD")), at("docs/old.md"));
+  assert.equal(await resolveOutputFile(at("DOCS/New.md")), at("docs/New.md")); // a new file keeps the name it is given
+  await refused(at(".LINKED-RC"), /reached through a link that is hidden/);
+  await refused(at("CFG/HOOK"), /reached through a link that is hidden/);
+  assert.deepEqual(await outputPath(at("DOCS/VIA-RC.MD")), { target: at("dotfiles/zshrc"), links: [at("docs/via-rc.md"), at(".linked-rc")] });
+  assert.deepEqual(await outputPath(at("CFG/HOOK")), { target: at("dotfiles/zshrc"), links: [at("cfg"), at(".hidden/hook")] });
 });
 
 test("judges a link by where it leads", async () => {
@@ -97,6 +125,9 @@ test("refuses a folder, a missing folder and a name the system does not take", a
   // A separator at the end names a folder, even where a file of that name exists or none does.
   await refused(at("docs/old.md") + "/", /is a folder/);
   await refused(at("docs/new-folder") + "/", /is a folder/);
+  await refused(at("docs/new-folder") + "/.", /is a folder/);
+  await refused(at("docs/new-folder") + "/..", /is a folder/);
+  await refused(at("docs/old.md") + "/.", /is a folder/);
   await refused(at("docs/new.md") + "\\", /is a folder/, { platform: "win32" });
   await refused(at("missing/new.md"), /folder for the output file \(-o\) was not found/);
   await refused(at("docs/old.md/new.md"), /folder for the output file \(-o\) was not found/); // a file on the way

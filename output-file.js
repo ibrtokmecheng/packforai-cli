@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, open, readlink, realpath } from "node:fs/promises";
+import { lstat, open, readdir, readlink, realpath } from "node:fs/promises";
 import path from "node:path";
 import { homeFolder, isWindowsNetworkPath, LEAVE_TO_USER, placeProblem } from "./local-file.js";
 
@@ -22,18 +22,16 @@ export async function resolveOutputFile(output, { allowedDirs, home = homeFolder
       "Network paths are not written to. For the output file (-o), use a mapped drive letter instead, such as Z:\\report.md."
     );
   }
-  // path.resolve() would drop the last separator and turn the folder name into a file name.
-  if (output.endsWith("/") || (platform === "win32" && output.endsWith("\\"))) throw isFolder();
+  // A path that ends with a separator, `.` or `..` names a folder. path.resolve() would drop that ending and turn the
+  // folder name into a file name.
+  if (["", ".", ".."].includes(output.split(platform === "win32" ? /[\\/]/ : "/").at(-1))) throw isFolder();
 
-  const { file, links, folder } = await followLinks(path.resolve(output), platform);
-  if (folder) throw isFolder();
-  const target = await atRealFolder(file);
-
+  const { target, links } = await outputPath(output, platform);
   const options = { allowedDirs, home, platform };
   let problem = await placeProblem(target, options);
   let subject = "is";
   for (const link of problem ? [] : links) {
-    problem = await placeProblem(await atRealFolder(link), { ...options, passingThrough: true });
+    problem = await placeProblem(link, { ...options, passingThrough: true });
     if (problem) {
       subject = "is reached through a link that is";
       break;
@@ -63,6 +61,19 @@ export async function resolveOutputFile(output, { allowedDirs, home = homeFolder
     );
   }
   return target;
+}
+
+/**
+ * Where `output` leads: the file to write (`target`) and every link passed on the way to it (`links`), each under the
+ * names its folders list. Refuses a path that names a folder or leads nowhere that can be checked.
+ */
+export async function outputPath(output, platform = process.platform) {
+  const { file, exists, links, folder } = await followLinks(path.resolve(output), platform);
+  if (folder) throw isFolder();
+  const target = exists ? await underListedName(file) : await atRealFolder(file);
+  const listed = [];
+  for (const link of links) listed.push(await underListedName(link));
+  return { target, links: listed };
 }
 
 /**
@@ -111,9 +122,9 @@ export async function writeWithoutFollowing(target, text) {
 
 /**
  * Walks `file` part by part, the way the system does when it opens a file. Returns the path it leads to (with no link
- * left in it), every link passed on the way, and whether a folder is there. The last part may be missing: that is a
- * file about to be created. It may not be missing at the end of a link, because writing through such a link would
- * create whatever file the link names.
+ * left in it), whether something exists there and whether that is a folder, and every link passed on the way. The
+ * last part may be missing: that is a file about to be created. It may not be missing at the end of a link, because
+ * writing through such a link would create whatever file the link names.
  */
 async function followLinks(file, platform) {
   const split = (text) => text.split(platform === "win32" ? /[\\/]+/ : /\/+/).filter(Boolean);
@@ -138,7 +149,7 @@ async function followLinks(file, platform) {
       // Anything but a missing last part: a missing folder, a file on the way, no access, a name the system refuses.
       if (error?.code !== "ENOENT" || rest.length) throw folderNotFound();
       if (endsInLink) throw brokenLink();
-      return { file: entry, links, folder: false };
+      return { file: entry, exists: false, links, folder: false };
     }
     if (stats.isSymbolicLink()) {
       links.push(entry);
@@ -157,17 +168,47 @@ async function followLinks(file, platform) {
       folder = stats.isDirectory();
     }
   }
-  return { file: done, links, folder };
+  return { file: done, exists: true, links, folder };
 }
 
-// The same path with its folder under the folder's real name: the letter case and the short names a system accepts in
-// place of that name would otherwise hide a folder such as `Library` from the place rule.
+// A system may open a folder or a file under more names than the one its folder lists: another letter case, a short
+// name, a name with characters the file system skips. The place rule has to see the listed names, or a folder such as
+// `Library` and a file such as `.zshrc` could be named past it. These two give a path under those names.
+
+// For a file that does not exist yet: its folder under the folder's real name.
 async function atRealFolder(file) {
   try {
     return path.join(await realpath(path.dirname(file)), path.basename(file));
   } catch {
     throw folderNotFound();
   }
+}
+
+// For a file or a link that exists (the link itself, not what it leads to): also its own name as its folder lists it.
+async function underListedName(entry) {
+  const inFolder = await atRealFolder(entry);
+  try {
+    return path.join(path.dirname(inFolder), await listedName(path.dirname(inFolder), path.basename(inFolder)));
+  } catch (error) {
+    if (error instanceof OutputRejectedError) throw error;
+    throw folderNotFound();
+  }
+}
+
+/** The name under which `folder` lists the entry that `name` opens there. */
+export async function listedName(folder, name) {
+  const names = await readdir(folder);
+  if (names.includes(name)) return name;
+  // Listed under another name: found by what it is, not by what it is called.
+  const wanted = await lstat(path.join(folder, name), { bigint: true });
+  for (const other of wanted.ino ? names : []) {
+    const stats = await lstat(path.join(folder, other), { bigint: true }).catch(() => null);
+    if (stats && stats.ino === wanted.ino && stats.dev === wanted.dev) return other;
+  }
+  throw new OutputRejectedError(
+    "The output file (-o) could not be found in its folder under the name that was given, so it could not be checked " +
+      "and nothing was converted or written. Give the name exactly as the folder lists it."
+  );
 }
 
 function folderNotFound() {
