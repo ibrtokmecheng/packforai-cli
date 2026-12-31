@@ -74,6 +74,10 @@ test("refuses hidden files and anything inside hidden folders", async () => {
   assert.match(protectedPlace("/Users/me/\u200c.zshrc", "/Users/me", null, "darwin"), /hidden/);
   assert.match(protectedPlace("/Users/me/\u202e\ufeff.aws/keys.json", "/Users/me", "/Users/me", "darwin"), /hidden/);
   assert.equal(protectedPlace("/Users/me/docs/a\u200cb.pdf", "/Users/me", null, "darwin"), null);
+  // U+F029 is written to an exFAT disk as a dot.
+  assert.match(protectedPlace("/Volumes/usb/\uf029zshenv", "/Users/me", null, "darwin"), /hidden/);
+  assert.match(protectedPlace("/Volumes/usb/\u200c\uf029ssh/config", "/Users/me", null, "darwin"), /hidden/);
+  assert.equal(protectedPlace("/Volumes/usb/report\uf029final.pdf", "/Users/me", null, "darwin"), null);
 });
 
 test("judges a symbolic link by the file it points to", async () => {

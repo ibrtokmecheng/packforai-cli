@@ -70,6 +70,10 @@ test("refuses a hidden file and anything inside a hidden folder, new or existing
     await refused(at(`${unseen}.linked-rc`), /hidden/);
   }
   assert.equal(await resolveOutputFile(at("docs/a\u200cb.md")), at("docs/a\u200cb.md")); // not in front of a dot
+  // U+F029 is written to an exFAT disk as a dot, so a new file with that name would be a hidden one.
+  await refused(at("\uf029zshenv"), /hidden/);
+  await refused(at("docs/\u200c\uf029new.md"), /hidden/);
+  assert.equal(await resolveOutputFile(at("docs/a\uf029b.md")), at("docs/a\uf029b.md"));
 });
 
 test("a file or a link is judged under the name its folder lists, whatever name opens it", async () => {

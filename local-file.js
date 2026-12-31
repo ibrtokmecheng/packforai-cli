@@ -84,9 +84,10 @@ export function protectedPlace(file, home, root, platform = process.platform) {
 }
 
 // Characters that are not shown do not count: some file systems (HFS+ on macOS) skip them when they look a name up, so
-// a name with one in front of its dot opens the hidden file itself.
+// a name with one in front of its dot opens the hidden file itself. U+F029 counts as a dot: on exFAT disks macOS writes
+// it to the disk as one, so a new file with that name would be a hidden one.
 function startsWithDot(name) {
-  return name.replace(/\p{Default_Ignorable_Code_Point}/gu, "").startsWith(".");
+  return /^[.\uF029]/.test(name.replace(/\p{Default_Ignorable_Code_Point}/gu, ""));
 }
 
 // macOS shows the same folders under a second name, which realpath() does not turn into the usual one.
