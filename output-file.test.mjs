@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
-import { OutputRejectedError, resolveOutputFile, writeOutputFile } from "./output-file.js";
+import { OutputRejectedError, resolveOutputFile, writeOutputFile, writeWithoutFollowing } from "./output-file.js";
 
 let root;
 const at = (...parts) => path.join(root, ...parts);
@@ -11,15 +11,27 @@ const SECRET = "top-secret-content";
 
 before(async () => {
   root = await realpath(await mkdtemp(path.join(tmpdir(), "packforai-cli-")));
-  for (const dir of ["docs", "docs-other", ".hidden/deep"]) await mkdir(at(dir), { recursive: true });
-  await writeFile(at("docs/old.md"), "old");
-  for (const file of [".zshrc", ".hidden/deep/creds.json"]) await writeFile(at(file), SECRET);
+  for (const dir of ["docs", "docs-other", ".hidden/deep", "dotfiles/config", "dotfiles/fish"]) await mkdir(at(dir), { recursive: true });
+  for (const file of ["docs/old.md", "docs/peek.md", "dotfiles/zshrc"]) await writeFile(at(file), "old");
+  for (const file of [".zshrc", ".hidden/deep/creds.json", ".hidden/peek.md"]) await writeFile(at(file), SECRET);
+  // Links in ordinary folders.
   await symlink(at("docs/old.md"), at("docs/link-ok.md"));
   await symlink(at(".hidden/deep/creds.json"), at("docs/link-to-hidden.md"));
   await symlink(at(".hidden/deep/new.md"), at("docs/link-to-new-hidden.md")); // leads to a file that does not exist yet
   await symlink(at("docs-other/new.md"), at("docs/link-to-new-outside.md"));
   await symlink(at(".hidden/deep"), at("docs/folder-link"));
   await symlink(at("docs"), at("docs-link"));
+  await symlink("folder-link/../peek.md", at("docs/dotdot.md")); // through the link, `..` is .hidden, not docs
+  await symlink(at("loop-b"), at("loop-a"));
+  await symlink(at("loop-a"), at("loop-b"));
+  // Links in protected places that lead to ordinary ones, as a dotfiles folder or a hook kept in the project has them.
+  await symlink(at("dotfiles/zshrc"), at(".linked-rc"));
+  await symlink(at("dotfiles/config"), at(".linked-config"));
+  await symlink(at("dotfiles/zshrc"), at(".hidden/hook"));
+  await symlink(at("dotfiles/fish"), at(".hidden/fish"));
+  await symlink(at(".hidden/deep"), at(".hidden/cur"));
+  await symlink(at(".hidden"), at("cfg")); // an ordinary name for a hidden folder
+  await symlink(at(".linked-rc"), at("docs/via-rc.md"));
 });
 after(() => rm(root, { recursive: true, force: true }));
 
@@ -36,13 +48,14 @@ test("accepts a new or an existing file in an ordinary folder and returns its re
   assert.equal(await resolveOutputFile(at("docs/old.md")), at("docs/old.md"));
   assert.equal(await resolveOutputFile(path.relative(process.cwd(), at("docs/new.md"))), at("docs/new.md"));
   assert.equal(await resolveOutputFile(at("docs/no-extension")), at("docs/no-extension")); // any file type may be written
-  // Links are followed first: to the file, and to the folder of a new file.
+  // Links in ordinary folders are followed: to the file, and to the folder of a new file.
   assert.equal(await resolveOutputFile(at("docs/link-ok.md")), at("docs/old.md"));
   assert.equal(await resolveOutputFile(at("docs-link/new.md")), at("docs/new.md"));
+  assert.equal(await resolveOutputFile(`${at("docs/folder-link")}/../new.md`), at("docs/new.md")); // `..` in what is typed is taken first
 });
 
 test("refuses a hidden file and anything inside a hidden folder, new or existing", async () => {
-  await refused(at(".zshrc"), /hidden/);
+  await refused(at(".zshrc"), /output file \(-o\) is hidden/);
   await refused(at(".new-file"), /hidden/);
   await refused(at("docs/.new.md"), /hidden/);
   await refused(at(".hidden/deep/creds.json"), /hidden.*PACKFORAI_ALLOWED_DIRS/);
@@ -53,17 +66,38 @@ test("refuses a hidden file and anything inside a hidden folder, new or existing
 });
 
 test("judges a link by where it leads", async () => {
-  await refused(at("docs/link-to-hidden.md"), /hidden/);
-  await refused(at("docs/folder-link/new.md"), /hidden/);
+  await refused(at("docs/link-to-hidden.md"), /output file \(-o\) is hidden/);
+  await refused(at("docs/folder-link/new.md"), /output file \(-o\) is hidden/);
   await refused(at("docs/folder-link/creds.json"), /hidden/);
+  await refused(at("cfg/deep/new.md"), /output file \(-o\) is hidden/);
+  await refused(at("docs/dotdot.md"), /output file \(-o\) is hidden/); // a `..` inside a link is taken after the link before it
   // Writing through a link to a missing file would create that file, so such a link is never written through.
   await refused(at("docs/link-to-new-hidden.md"), /link whose target was not found/);
   await refused(at("docs/link-to-new-outside.md"), /link whose target was not found/);
+  await refused(at("loop-a"), /link whose target was not found/);
+});
+
+test("refuses a link that is in a protected place itself, even one that leads to an ordinary folder", async () => {
+  const throughLink = /reached through a link that is hidden or inside a hidden folder.*nothing was converted or written/;
+  await refused(at(".linked-rc"), throughLink); // ~/.zshrc kept in a dotfiles folder
+  await refused(at(".linked-config/new.fish"), throughLink); // ~/.config kept in a dotfiles folder
+  await refused(at(".hidden/hook"), throughLink); // .git/hooks/pre-commit kept in the project
+  await refused(at(".hidden/fish/new.fish"), throughLink);
+  await refused(at("cfg/hook"), throughLink); // the same links, reached under an ordinary name
+  await refused(at("cfg/fish/new.fish"), throughLink);
+  await refused(at("docs/via-rc.md"), throughLink); // a link to such a link
+  await refused(at(".linked-rc"), /leave that decision to the user/);
+  for (const file of ["dotfiles/config/new.fish", "dotfiles/fish/new.fish"]) await assert.rejects(lstat(at(file)), { code: "ENOENT" });
 });
 
 test("refuses a folder, a missing folder and a name the system does not take", async () => {
   await refused(at("docs"), /is a folder/);
   await refused(at("docs-link"), /is a folder/);
+  await refused(root + path.sep, /is a folder/);
+  // A separator at the end names a folder, even where a file of that name exists or none does.
+  await refused(at("docs/old.md") + "/", /is a folder/);
+  await refused(at("docs/new-folder") + "/", /is a folder/);
+  await refused(at("docs/new.md") + "\\", /is a folder/, { platform: "win32" });
   await refused(at("missing/new.md"), /folder for the output file \(-o\) was not found/);
   await refused(at("docs/old.md/new.md"), /folder for the output file \(-o\) was not found/); // a file on the way
   await refused(at("docs/bad\0name.md"), /folder for the output file \(-o\) was not found/);
@@ -72,7 +106,7 @@ test("refuses a folder, a missing folder and a name the system does not take", a
 test("PACKFORAI_ALLOWED_DIRS limits writing to the listed folders", async () => {
   const allowedDirs = [at("docs"), at("does-not-exist")].join(path.delimiter);
   assert.equal(await resolveOutputFile(at("docs/new.md"), { allowedDirs }), at("docs/new.md"));
-  assert.equal(await resolveOutputFile(at("docs-link/new.md"), { allowedDirs }), at("docs/new.md"));
+  assert.equal(await resolveOutputFile(at("docs-link/new.md"), { allowedDirs }), at("docs/new.md")); // the link itself may be outside
   await refused(at("docs-other/new.md"), /outside the folders listed in PACKFORAI_ALLOWED_DIRS.*leave that decision to the user/, { allowedDirs });
   await refused(at("docs/../docs-other/new.md"), /PACKFORAI_ALLOWED_DIRS/, { allowedDirs });
   await refused(at("new.md"), /PACKFORAI_ALLOWED_DIRS/, { allowedDirs }); // the folder above a listed one
@@ -89,6 +123,12 @@ test("a hidden folder is opened for writing by listing it, not by listing a fold
   }
   await refused(at(".hidden/deep/new.md"), /hidden.*limits reading and writing to only the folders it lists/, { allowedDirs: root });
   await refused(at(".zshrc"), /hidden/, { allowedDirs: root });
+  // A link inside the listed hidden folder is open with it. A hidden link outside the list is not, wherever it leads.
+  assert.equal(await resolveOutputFile(at(".hidden/cur/new.md"), { allowedDirs: at(".hidden") }), at(".hidden/deep/new.md"));
+  await refused(at(".hidden/cur/new.md"), /reached through a link that is hidden/, { allowedDirs: at(".hidden/deep") });
+  await refused(at(".linked-rc"), /reached through a link that is hidden/, { allowedDirs: at("dotfiles") });
+  await refused(at(".linked-rc"), /reached through a link that is hidden/, { allowedDirs: root });
+  await refused(at(".hidden/hook"), /outside the folders listed/, { allowedDirs: at(".hidden") }); // it leads out of the list
 });
 
 test("app data in the home folder is refused, cloud drives are not", async () => {
@@ -97,7 +137,7 @@ test("app data in the home folder is refused, cloud drives are not", async () =>
   const cloud = path.join(home, "Library/CloudStorage/Drive");
   for (const dir of [agents, cloud, path.join(home, "Documents")]) await mkdir(dir, { recursive: true });
   const mac = { home, platform: "darwin" };
-  await refused(path.join(agents, "run-me.plist"), /Library folder, where apps keep their data.*limits reading and writing/, mac);
+  await refused(path.join(agents, "run-me.plist"), /output file \(-o\) is inside the Library folder, where apps keep their data.*limits reading and writing/, mac);
   await refused(path.join(agents, "run-me.plist"), /Library folder/, { ...mac, allowedDirs: home });
   await refused(path.join(home, "Library/new.md"), /Library folder/, mac);
   assert.equal(await resolveOutputFile(path.join(agents, "x.md"), { ...mac, allowedDirs: path.join(home, "Library") }), path.join(agents, "x.md"));
@@ -105,6 +145,19 @@ test("app data in the home folder is refused, cloud drives are not", async () =>
   assert.equal(await resolveOutputFile(path.join(home, "Documents/new.md"), mac), path.join(home, "Documents/new.md"));
   // Linux has no such folder.
   assert.equal(await resolveOutputFile(path.join(agents, "x.md"), { home, platform: "linux" }), path.join(agents, "x.md"));
+
+  // A link among the app data that leads to an ordinary folder, and a link in a cloud drive.
+  await writeFile(path.join(home, "Documents/agent.plist"), "old");
+  await symlink(path.join(home, "Documents/agent.plist"), path.join(agents, "linked.plist"));
+  await symlink(path.join(home, "Documents"), path.join(cloud, "shortcut"));
+  await refused(path.join(agents, "linked.plist"), /reached through a link that is inside the Library folder/, mac);
+  assert.equal(await resolveOutputFile(path.join(cloud, "shortcut/new.md"), mac), path.join(home, "Documents/new.md"));
+  // Where letter case does not matter to the system, it does not get a path past the rule either.
+  const shouted = path.join(home, "LIBRARY/launchagents/linked.plist");
+  if (await lstat(shouted).catch(() => null)) {
+    await refused(shouted, /reached through a link that is inside the Library folder/, mac);
+    await refused(path.join(home, "LIBRARY/launchagents/new.plist"), /output file \(-o\) is inside the Library folder/, mac);
+  }
 });
 
 test("without a home folder nothing is written where app data cannot be told apart", async () => {
@@ -124,16 +177,50 @@ test("Windows network paths are refused from the text alone", async () => {
 });
 
 test("writes the text, replacing what the file held", async () => {
-  const target = await resolveOutputFile(at("docs/written.md"));
-  await writeOutputFile(target, "a much longer first text");
-  await writeOutputFile(await resolveOutputFile(at("docs/written.md")), "# Hello");
-  assert.equal(await readFile(at("docs/written.md"), "utf8"), "# Hello");
+  const output = at("docs/written.md");
+  await writeOutputFile(output, await resolveOutputFile(output), "a much longer first text");
+  await writeOutputFile(output, await resolveOutputFile(output), "# Hello");
+  assert.equal(await readFile(output, "utf8"), "# Hello");
+  // Through a link in an ordinary folder, the file it leads to is written and the link stays.
+  await writeOutputFile(at("docs/link-ok.md"), await resolveOutputFile(at("docs/link-ok.md")), "# Linked");
+  assert.equal(await readFile(at("docs/old.md"), "utf8"), "# Linked");
+  assert.ok((await lstat(at("docs/link-ok.md"))).isSymbolicLink());
 });
 
-test("a link put in the file's place after the check is not written through", { skip: process.platform === "win32" }, async () => {
-  const target = await resolveOutputFile(at("docs/swapped.md"));
-  await symlink(at(".zshrc"), at("docs/swapped.md")); // what could happen while the document is being converted
-  await assert.rejects(writeOutputFile(target, "# Hello"), (error) => {
+test("a path that leads somewhere else after the check is not written to", async () => {
+  const changed = /no longer leads to the same place/;
+  const notWritten = async (output, target) => {
+    await assert.rejects(writeOutputFile(output, target, "# Hello"), (error) => {
+      assert.ok(error instanceof OutputRejectedError, String(error));
+      assert.match(error.message, changed);
+      return true;
+    });
+  };
+  // What could happen while the document is being converted: a link takes the place of the file...
+  const file = await resolveOutputFile(at("docs/swapped.md"));
+  await symlink(at(".zshrc"), at("docs/swapped.md"));
+  await notWritten(at("docs/swapped.md"), file);
+  // ...or of its folder...
+  await mkdir(at("swapped-folder"));
+  const inFolder = await resolveOutputFile(at("swapped-folder/out.md"));
+  await rm(at("swapped-folder"), { recursive: true });
+  await symlink(at(".hidden/deep"), at("swapped-folder"));
+  await notWritten(at("swapped-folder/out.md"), inFolder);
+  // ...or a link in an ordinary folder is turned to another ordinary file.
+  await symlink(at("docs/old.md"), at("docs/turned.md"));
+  const first = await resolveOutputFile(at("docs/turned.md"));
+  await rm(at("docs/turned.md"));
+  await symlink(at("docs/peek.md"), at("docs/turned.md"));
+  await notWritten(at("docs/turned.md"), first);
+
+  assert.equal(await readFile(at(".zshrc"), "utf8"), SECRET);
+  assert.equal(await readFile(at("docs/peek.md"), "utf8"), "old");
+  await assert.rejects(lstat(at(".hidden/deep/out.md")), { code: "ENOENT" });
+});
+
+test("the write itself does not follow a link in the file's place", { skip: process.platform === "win32" }, async () => {
+  await symlink(at(".zshrc"), at("docs/late-link.md"));
+  await assert.rejects(writeWithoutFollowing(at("docs/late-link.md"), "# Hello"), (error) => {
     assert.ok(error instanceof OutputRejectedError, String(error));
     assert.match(error.message, /replaced by a link/);
     return true;

@@ -87,10 +87,12 @@ async function loadInput(input) {
   }
 }
 
+const OUTPUT_RULES = { allowedDirs: process.env.PACKFORAI_ALLOWED_DIRS };
+
 // Checks where the Markdown would be written. Anything refused here ends the process before the document is read.
 async function checkOutput(out) {
   try {
-    return await resolveOutputFile(out, { allowedDirs: process.env.PACKFORAI_ALLOWED_DIRS });
+    return await resolveOutputFile(out, OUTPUT_RULES);
   } catch (error) {
     if (error instanceof OutputRejectedError) fail(error.message);
     fail(`could not check the output file: ${error instanceof Error ? error.message : String(error)}`);
@@ -142,7 +144,7 @@ async function main() {
   if (tokenSummary) process.stderr.write(`Done: ${tokenSummary}.\n`);
 
   if (outFile) {
-    await writeOutputFile(outFile, markdown);
+    await writeOutputFile(opts.out, outFile, markdown, OUTPUT_RULES);
     process.stderr.write(`Wrote ${opts.out}\n`);
   } else {
     process.stdout.write(markdown + "\n");

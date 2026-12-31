@@ -103,6 +103,8 @@ test("a refused output file exits with 1 before the document is read or sent, an
   const inDir = (...parts) => path.join(dir, ...parts);
   await symlink(inDir(".secret.json"), inDir("docs", "link-out.md"));
   await symlink(inDir(".aws", "new.md"), inDir("docs", "link-new.md")); // leads to a file that does not exist yet
+  await writeFile(inDir("docs", "rc"), "kept in an ordinary folder");
+  await symlink(inDir("docs", "rc"), inDir(".linked-rc")); // a hidden name that leads to it
   const before = (await readdir(dir, { recursive: true })).sort();
   const cases = [
     [".zshrc", /output file \(-o\) is hidden/], // relative to the working folder
@@ -112,7 +114,9 @@ test("a refused output file exits with 1 before the document is read or sent, an
     [inDir(".aws", "new.md"), /output file \(-o\) is hidden/, { PACKFORAI_ALLOWED_DIRS: dir }],
     [inDir("docs", "link-out.md"), /output file \(-o\) is hidden/],
     [inDir("docs", "link-new.md"), /link whose target was not found/],
+    [inDir(".linked-rc"), /reached through a link that is hidden/],
     [inDir("docs"), /is a folder/],
+    [inDir("docs", "new") + "/", /is a folder/],
     [inDir("missing", "out.md"), /folder for the output file \(-o\) was not found/],
     [inDir("out.md"), /output file \(-o\) is outside the folders listed/, { PACKFORAI_ALLOWED_DIRS: inDir("docs") }]
   ];
@@ -132,6 +136,7 @@ test("a refused output file exits with 1 before the document is read or sent, an
   for (const file of [inDir(".secret.json"), inDir(".aws", "keys.json"), path.join(appData, "x.json")]) {
     assert.equal(await readFile(file, "utf8"), SECRET, file);
   }
+  assert.equal(await readFile(inDir("docs", "rc"), "utf8"), "kept in an ordinary folder");
 });
 
 test("there is no option that skips the checks", async (t) => {
@@ -171,6 +176,15 @@ test("an accepted file keeps the output format, on stdout and with -o", async (t
     stderr: 'Converting "report.pdf"...\nDone: 100 to 80 tokens (20% fewer).\nWrote new.md\n'
   });
   assert.equal(await readFile(path.join(dir, "new.md"), "utf8"), "# Hello");
+});
+
+// macOS names the open output by a link in /dev. Other systems name it differently.
+test("-o /dev/stdout and /dev/null keep working", { skip: process.platform !== "darwin" }, async (t) => {
+  const { dir, run } = await setup(t);
+  const file = path.join(dir, "docs", "report.pdf");
+  const progress = 'Converting "report.pdf"...\nDone: 100 to 80 tokens (20% fewer).\n';
+  assert.deepEqual(await run([file, "-o", "/dev/stdout"]), { code: 0, stdout: "# Hello", stderr: `${progress}Wrote /dev/stdout\n` });
+  assert.deepEqual(await run([file, "-o", "/dev/null"]), { code: 0, stdout: "", stderr: `${progress}Wrote /dev/null\n` });
 });
 
 test("an accepted URL is downloaded, named after its path and uploaded", async (t) => {

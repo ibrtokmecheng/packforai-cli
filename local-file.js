@@ -93,11 +93,17 @@ function withoutDataVolume(file, platform) {
  * document that is read and for the file that is written. `file` must be a real path; it does not have to exist.
  * `allowedDirs` is the raw PACKFORAI_ALLOWED_DIRS value; unset or blank means no folder list. The answer is one of
  * `{ reason: "outside" }` (not in a listed folder), `{ reason: "no-home", variable }` and `{ reason: "protected", place }`.
+ * `passingThrough` is for a link on the way to a file: it does not have to be in a listed folder itself, but outside
+ * them no list opens its place either.
  */
-export async function placeProblem(file, { allowedDirs, home = homeFolder(), platform = process.platform } = {}) {
+export async function placeProblem(
+  file,
+  { allowedDirs, home = homeFolder(), platform = process.platform, passingThrough = false } = {}
+) {
   // Without a folder list there is one candidate: no root.
-  const roots = allowedDirs?.trim() ? await listedFoldersContaining(file, allowedDirs, platform) : [null];
-  if (!roots.length) return { reason: "outside" };
+  let roots = allowedDirs?.trim() ? await listedFoldersContaining(file, allowedDirs, platform) : [null];
+  if (!roots.length && !passingThrough) return { reason: "outside" };
+  if (!roots.length) roots = [null];
   if (home === null && appDataFolder(platform)) {
     // Without the home folder, app data cannot be told apart from documents.
     return { reason: "no-home", variable: platform === "win32" ? "USERPROFILE" : "HOME" };
