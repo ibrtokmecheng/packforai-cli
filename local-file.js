@@ -11,7 +11,7 @@ import {
 } from "./document-rules.js";
 
 // The setting can be given on the command line, so an assistant could write it too. The decision is the user's.
-const LEAVE_TO_USER = "An assistant running this command should report the refusal and leave that decision to the user.";
+export const LEAVE_TO_USER = "An assistant running this command should report the refusal and leave that decision to the user.";
 
 export function hasSupportedExtension(file) {
   return SUPPORTED_EXTENSIONS.includes(path.extname(file).slice(1).toLowerCase());
@@ -89,6 +89,25 @@ function withoutDataVolume(file, platform) {
 }
 
 /**
+ * Why this tool must not touch `file` because of where it is, or null if its place is fine. The one place rule, for the
+ * document that is read and for the file that is written. `file` must be a real path; it does not have to exist.
+ * `allowedDirs` is the raw PACKFORAI_ALLOWED_DIRS value; unset or blank means no folder list. The answer is one of
+ * `{ reason: "outside" }` (not in a listed folder), `{ reason: "no-home", variable }` and `{ reason: "protected", place }`.
+ */
+export async function placeProblem(file, { allowedDirs, home = homeFolder(), platform = process.platform } = {}) {
+  // Without a folder list there is one candidate: no root.
+  const roots = allowedDirs?.trim() ? await listedFoldersContaining(file, allowedDirs, platform) : [null];
+  if (!roots.length) return { reason: "outside" };
+  if (home === null && appDataFolder(platform)) {
+    // Without the home folder, app data cannot be told apart from documents.
+    return { reason: "no-home", variable: platform === "win32" ? "USERPROFILE" : "HOME" };
+  }
+  const realHome = home === null ? "" : await realpath(home).catch(() => home);
+  const problems = roots.map((root) => protectedPlace(file, realHome, root, platform));
+  return problems.every((problem) => problem !== null) ? { reason: "protected", place: problems[0] } : null;
+}
+
+/**
  * Reads a local document after checking it. Every check on the file runs on its real path, so a symbolic link is judged
  * by the file it points to. `allowedDirs` is the raw PACKFORAI_ALLOWED_DIRS value; unset or blank means no folder list.
  */
@@ -107,30 +126,26 @@ export async function readLocalDocument(
     throw new InputRejectedError("The file was not found or cannot be accessed. Check the path.");
   }
 
-  // Without a folder list there is one candidate: no root.
-  const roots = allowedDirs?.trim() ? await listedFoldersContaining(file, allowedDirs, platform) : [null];
-  if (!roots.length) {
+  const problem = await placeProblem(file, { allowedDirs, home, platform });
+  if (problem?.reason === "outside") {
     throw new InputRejectedError(
       "This file is outside the folders listed in PACKFORAI_ALLOWED_DIRS, so it was not read. To allow it, the user " +
         "can add its folder to that setting (absolute folders; ~ is not expanded). " +
         LEAVE_TO_USER
     );
   }
-  if (home === null && appDataFolder(platform)) {
-    // Without the home folder, app data cannot be told apart from documents, so nothing is read.
-    const variable = platform === "win32" ? "USERPROFILE" : "HOME";
+  if (problem?.reason === "no-home") {
+    // Nothing is read then.
     throw new InputRejectedError(
-      `This computer's home folder could not be found (the ${variable} variable is empty or not a full path), so the ` +
-        `file could not be checked and was not read. Set ${variable} to your home folder and try again.`
+      `This computer's home folder could not be found (the ${problem.variable} variable is empty or not a full path), so the ` +
+        `file could not be checked and was not read. Set ${problem.variable} to your home folder and try again.`
     );
   }
-  const realHome = home === null ? "" : await realpath(home).catch(() => home);
-  const problems = roots.map((root) => protectedPlace(file, realHome, root, platform));
-  if (problems.every((problem) => problem !== null)) {
+  if (problem) {
     throw new InputRejectedError(
-      `This file is ${problems[0]}, so it was not read. Such places often hold keys and settings. To allow it, ` +
+      `This file is ${problem.place}, so it was not read. Such places often hold keys and settings. To allow it, ` +
         "the user can list the hidden or app data folder itself in PACKFORAI_ALLOWED_DIRS. That setting limits reading " +
-        "to only the folders it lists, so document folders must be listed there too. " +
+        "and writing to only the folders it lists, so document folders must be listed there too. " +
         LEAVE_TO_USER
     );
   }

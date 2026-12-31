@@ -70,7 +70,8 @@ test("a refused input exits with 1, prints only the reason and never reaches the
     [inDir(".aws", "keys.json"), /hidden/],
     [inDir(".aws", "keys.json"), /hidden/, { PACKFORAI_ALLOWED_DIRS: dir }],
     [inDir("docs", "link.pdf"), /Unsupported file type/],
-    [inDir("docs", "report.pdf"), /outside the folders listed/, { PACKFORAI_ALLOWED_DIRS: inDir(".aws") }],
+    // The output file is in a listed folder here, so it is the input that is refused.
+    [inDir("docs", "report.pdf"), /This file is outside the folders listed/, { PACKFORAI_ALLOWED_DIRS: [inDir(".aws"), inDir("out")].join(path.delimiter) }],
     [`http://127.0.0.1:${apiPort}/x.pdf`, /Only https/],
     ["http://docs.invalid/x.pdf", /Only https/],
     [`https://127.0.0.1:${apiPort}/x.pdf`, /public internet address/],
@@ -84,8 +85,9 @@ test("a refused input exits with 1, prints only the reason and never reaches the
     execFileSync("mkfifo", [inDir("pipe.pdf")]); // opening a pipe would wait forever
     cases.push([inDir("pipe.pdf"), /regular file/]);
   }
+  await mkdir(inDir("out"));
   await Promise.all(cases.map(async ([input, reason, env]) => {
-    const { code, stdout, stderr } = await run([input, "-o", inDir("out.md")], env);
+    const { code, stdout, stderr } = await run([input, "-o", inDir("out", "out.md")], env);
     assert.equal(code, 1, input);
     assert.equal(stdout, "", input);
     assert.match(stderr, /^packforai: [^\n]+\n$/, input);
@@ -93,7 +95,43 @@ test("a refused input exits with 1, prints only the reason and never reaches the
     assert.ok(!stderr.includes(SECRET) && !stderr.includes("Converting"), input);
   }));
   assert.deepEqual(requests, []);
-  await assert.rejects(readFile(inDir("out.md")), { code: "ENOENT" });
+  assert.deepEqual(await readdir(inDir("out")), []);
+});
+
+test("a refused output file exits with 1 before the document is read or sent, and nothing is written", async (t) => {
+  const { dir, appData, requests, run } = await setup(t);
+  const inDir = (...parts) => path.join(dir, ...parts);
+  await symlink(inDir(".secret.json"), inDir("docs", "link-out.md"));
+  await symlink(inDir(".aws", "new.md"), inDir("docs", "link-new.md")); // leads to a file that does not exist yet
+  const before = (await readdir(dir, { recursive: true })).sort();
+  const cases = [
+    [".zshrc", /output file \(-o\) is hidden/], // relative to the working folder
+    [inDir(".secret.json"), /output file \(-o\) is hidden/],
+    [inDir(".aws", "keys.json"), /output file \(-o\) is hidden/],
+    [inDir(".aws", "new.md"), /output file \(-o\) is hidden/],
+    [inDir(".aws", "new.md"), /output file \(-o\) is hidden/, { PACKFORAI_ALLOWED_DIRS: dir }],
+    [inDir("docs", "link-out.md"), /output file \(-o\) is hidden/],
+    [inDir("docs", "link-new.md"), /link whose target was not found/],
+    [inDir("docs"), /is a folder/],
+    [inDir("missing", "out.md"), /folder for the output file \(-o\) was not found/],
+    [inDir("out.md"), /output file \(-o\) is outside the folders listed/, { PACKFORAI_ALLOWED_DIRS: inDir("docs") }]
+  ];
+  if (process.platform !== "linux") cases.push([path.join(appData, "new.json"), /where apps keep their data/]); // Linux has no such folder
+  // A web address that is never asked for: the output file is checked first.
+  const inputs = [inDir("docs", "report.pdf"), "https://docs.invalid/report.pdf"];
+  await Promise.all(cases.flatMap(([out, reason, env]) => inputs.map(async (input) => {
+    const { code, stdout, stderr } = await run([input, "--out", out], env);
+    assert.equal(code, 1, out);
+    assert.equal(stdout, "", out);
+    assert.match(stderr, /^packforai: [^\n]+\n$/, out);
+    assert.match(stderr, reason, out);
+    assert.ok(!stderr.includes(SECRET) && !stderr.includes("Converting"), out);
+  })));
+  assert.deepEqual(requests, []);
+  assert.deepEqual((await readdir(dir, { recursive: true })).sort(), before); // no file was created
+  for (const file of [inDir(".secret.json"), inDir(".aws", "keys.json"), path.join(appData, "x.json")]) {
+    assert.equal(await readFile(file, "utf8"), SECRET, file);
+  }
 });
 
 test("there is no option that skips the checks", async (t) => {
@@ -116,7 +154,8 @@ test("an accepted file keeps the output format, on stdout and with -o", async (t
   assert.deepEqual(requests, ["POST /convert", "GET /jobs/job1"]);
   assert.match(uploads[0], /filename="report\.pdf"[^]*\r\n\r\ndocument\r\n/);
 
-  const out = path.join(dir, "out.md");
+  const out = path.join(dir, "docs", "out.md");
+  await writeFile(out, "what the file held before, longer than the new text");
   assert.deepEqual(await run(["docs/report.pdf", "--full", "-o", out], { PACKFORAI_ALLOWED_DIRS: path.join(dir, "docs") }), {
     code: 0,
     stdout: "",
@@ -124,6 +163,14 @@ test("an accepted file keeps the output format, on stdout and with -o", async (t
   });
   assert.equal(await readFile(out, "utf8"), "# Hello");
   assert.equal(requests.at(-1), "GET /jobs/job1?format=full");
+
+  // Without a folder list, a new file in an ordinary folder, named relative to the working folder.
+  assert.deepEqual(await run([file, "-o", "new.md"]), {
+    code: 0,
+    stdout: "",
+    stderr: 'Converting "report.pdf"...\nDone: 100 to 80 tokens (20% fewer).\nWrote new.md\n'
+  });
+  assert.equal(await readFile(path.join(dir, "new.md"), "utf8"), "# Hello");
 });
 
 test("an accepted URL is downloaded, named after its path and uploaded", async (t) => {
@@ -155,8 +202,9 @@ test("--help names the setting; the package lists every module", async (t) => {
   const { run } = await setup(t);
   const { code, stdout } = await run(["--help"]);
   assert.equal(code, 0);
-  assert.match(stdout, /PACKFORAI_ALLOWED_DIRS/);
+  assert.match(stdout, /PACKFORAI_ALLOWED_DIRS  Only read and write files in these folders/);
   assert.match(stdout, /https:\/\//);
+  assert.match(stdout, /--out FILE .* A FILE that is\n +hidden or in a hidden or app data folder is refused\./);
   const { files } = JSON.parse(await readFile(path.join(here, "package.json"), "utf8"));
   const modules = (await readdir(here)).filter((name) => name.endsWith(".js"));
   assert.deepEqual(files.filter((name) => name.endsWith(".js")).sort(), modules.sort());

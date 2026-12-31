@@ -11,9 +11,9 @@
  *   packforai https://example.com/spec.docx -o spec.md
  *   packforai scan.pdf --ocr
  */
-import { writeFile } from "node:fs/promises";
 import { InputRejectedError } from "./document-rules.js";
 import { readLocalDocument } from "./local-file.js";
+import { OutputRejectedError, resolveOutputFile, writeOutputFile } from "./output-file.js";
 import { downloadDocument } from "./remote-file.js";
 import { formatTokenSummary } from "./token-summary.js";
 
@@ -32,15 +32,17 @@ folders and local or private network addresses are refused.
 Options:
   --ocr           Force OCR for scanned / image-only PDFs (paid plans: Pro, Scale, Day Pass).
   --full          Return the full document.md instead of the compact version.
-  -o, --out FILE  Write the Markdown to FILE instead of stdout.
+  -o, --out FILE  Write the Markdown to FILE instead of stdout. A FILE that is
+                  hidden or in a hidden or app data folder is refused.
   -h, --help      Show this help.
 
 Environment:
   PACKFORAI_API_KEY       Your PackForAI API key (required). Get one at
                           https://packforai.com/account (every plan, the free
                           plan included: 3 conversions a day).
-  PACKFORAI_ALLOWED_DIRS  Only read files in these folders (optional). Absolute
-                          folders, separated by : (or ; on Windows).
+  PACKFORAI_ALLOWED_DIRS  Only read and write files in these folders
+                          (optional). Absolute folders, separated by : (or ;
+                          on Windows).
 `;
 
 function parseArgs(argv) {
@@ -85,6 +87,16 @@ async function loadInput(input) {
   }
 }
 
+// Checks where the Markdown would be written. Anything refused here ends the process before the document is read.
+async function checkOutput(out) {
+  try {
+    return await resolveOutputFile(out, { allowedDirs: process.env.PACKFORAI_ALLOWED_DIRS });
+  } catch (error) {
+    if (error instanceof OutputRejectedError) fail(error.message);
+    fail(`could not check the output file: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
@@ -95,6 +107,7 @@ async function main() {
   if (!opts.input) fail("provide a file path or URL. Try --help.");
   if (!API_KEY) fail("PACKFORAI_API_KEY is not set. Get a key at https://packforai.com/account");
 
+  const outFile = opts.out ? await checkOutput(opts.out) : null;
   const { bytes, filename } = await loadInput(opts.input);
 
   const form = new FormData();
@@ -128,8 +141,8 @@ async function main() {
   const tokenSummary = formatTokenSummary(job.tokens);
   if (tokenSummary) process.stderr.write(`Done: ${tokenSummary}.\n`);
 
-  if (opts.out) {
-    await writeFile(opts.out, markdown, "utf8");
+  if (outFile) {
+    await writeOutputFile(outFile, markdown);
     process.stderr.write(`Wrote ${opts.out}\n`);
   } else {
     process.stdout.write(markdown + "\n");

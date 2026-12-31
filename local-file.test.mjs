@@ -100,7 +100,7 @@ test("a hidden folder is opened by listing it, not by listing a folder above it"
   for (const allowedDirs of [at(".hidden"), at(".hidden/deep"), [root, at(".hidden")].join(path.delimiter)]) {
     assert.equal((await readLocalDocument(hidden, { allowedDirs })).filename, "creds.json");
   }
-  await refused(hidden, /hidden.*limits reading to only the folders it lists, so document folders must be listed/, { allowedDirs: root });
+  await refused(hidden, /hidden.*limits reading and writing to only the folders it lists, so document folders must be listed/, { allowedDirs: root });
   await refused(at(".env.json"), /hidden/, { allowedDirs: root });
 });
 
@@ -113,7 +113,7 @@ test("app data in the home folder is refused, cloud drives are not", async () =>
     await writeFile(file, SECRET);
   }
   const options = { home, platform: "darwin" };
-  await refused(settings, /Library folder.*limits reading to only/, options);
+  await refused(settings, /Library folder.*limits reading and writing to only/, options);
   await refused(settings, /Library folder/, { ...options, allowedDirs: home });
   assert.equal((await readLocalDocument(settings, { ...options, allowedDirs: path.join(home, "Library") })).filename, "config.json");
   assert.equal((await readLocalDocument(cloud, options)).filename, "report.pdf");
