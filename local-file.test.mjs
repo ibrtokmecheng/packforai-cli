@@ -282,6 +282,13 @@ test("the app data folder also counts under other spellings that can open it", (
   assert.match(windows("C:\\Users\\me\\\u200bAppData\\Roaming\\x.json"), /AppData/);
   assert.match(windows("C:\\Users\\me\\APPDATA\uf000\\Roaming\\x.json"), /AppData/);
   assert.equal(windows("C:\\Users\\me\\AppData\\Local\\Temp\\x.pdf"), null);
+  // On Windows names are also the same when their lower-case forms are: the two forms of the sharp s.
+  const sharp = (file, root = null) => protectedPlace(file, "C:\\Users\\Gro\u00df", root, "win32");
+  assert.match(sharp("C:\\Users\\GRO\u1e9e\\AppData\\Roaming\\x.json"), /AppData/);
+  assert.match(sharp("C:\\Users\\GRO\u1e9e\\AppData\\Roaming\\x.json", "C:\\Users\\GRO\u1e9e"), /AppData/);
+  assert.equal(sharp("C:\\Users\\GRO\u1e9e\\AppData\\Roaming\\x.json", "C:\\Users\\GRO\u1e9e\\AppData\\Roaming"), null);
+  assert.equal(sharp("C:\\Users\\GRO\u1e9e\\AppData\\Local\\Temp\\x.pdf"), null);
+  assert.equal(sharp("C:\\Users\\GRO\u1e9e\\Documents\\x.pdf"), null);
 });
 
 test("a second entry in the home folder under another spelling of the app data folder does not open it", { skip: process.platform === "win32" }, async () => {

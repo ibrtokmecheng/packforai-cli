@@ -100,13 +100,19 @@ function spellingKey(name) {
     .toLowerCase();
 }
 
-/** Whether `file` is inside `dir`, or is `dir` itself with `orSame`, when every name is compared by its `spellingKey`. */
+/**
+ * Whether `file` is inside `dir`, or is `dir` itself with `orSame`, when every name is compared by its `spellingKey`.
+ * On Windows two names are also the same when their lower-case forms are, as `partsBelow` compares them there: the key
+ * alone tells the two forms of the sharp s (U+00DF and U+1E9E) apart.
+ */
 function isInsideInAnySpelling(dir, file, platform, orSame = false) {
-  const flavor = platform === "win32" ? path.win32 : path.posix;
-  const keys = (value) => flavor.normalize(value).split(flavor.sep).filter(Boolean).map(spellingKey);
-  const dirKeys = keys(dir);
-  const fileKeys = keys(file);
-  return fileKeys.length >= dirKeys.length + (orSame ? 0 : 1) && dirKeys.every((key, index) => key === fileKeys[index]);
+  const windows = platform === "win32";
+  const flavor = windows ? path.win32 : path.posix;
+  const names = (value) => flavor.normalize(value).split(flavor.sep).filter(Boolean);
+  const same = (a, b) => spellingKey(a) === spellingKey(b) || (windows && a.toLowerCase() === b.toLowerCase());
+  const dirNames = names(dir);
+  const fileNames = names(file);
+  return fileNames.length >= dirNames.length + (orSame ? 0 : 1) && dirNames.every((name, index) => same(name, fileNames[index]));
 }
 
 // Characters that are not shown do not count: some file systems (HFS+ on macOS) skip them when they look a name up, so
