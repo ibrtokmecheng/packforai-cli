@@ -27,7 +27,8 @@ Usage:
 
 The input is a PDF, DOCX, PPTX, XLSX, CSV or JSON file, or the public https://
 URL of one. It is uploaded to PackForAI. Hidden files and folders, app data
-folders and local or private network addresses are refused.
+folders and local or private network addresses are refused. Each name in a
+local path is checked as its folder lists it, not as it is typed.
 
 Options:
   --ocr           Force OCR for scanned / image-only PDFs (paid plans: Pro, Scale, Day Pass).

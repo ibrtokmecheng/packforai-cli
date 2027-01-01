@@ -69,6 +69,20 @@ Scripts and AI assistants can run this command too, and an assistant can be misl
 export PACKFORAI_ALLOWED_DIRS="/Users/you/Documents:/Users/you/Downloads"
 ```
 
+**How names are checked**
+
+- Before a path is judged, each folder and file name on its real path is replaced by the name its own folder lists for it. The rules above apply to that path, and that path is the one that is read or written. The home folder and the folders in `PACKFORAI_ALLOWED_DIRS` are treated the same way.
+- An input file is named as its folder lists it, in the `Converting "…"` line and in the upload. If you pass `REPORT.PDF` and the folder lists `report.pdf`, the name is `report.pdf`.
+- If a name opens something that its folder does not list under any name, the path is refused.
+- A name also counts as hidden when its dot comes after characters that are not shown (such as a byte order mark or a zero-width non-joiner), or when it starts with the character U+F029, which macOS takes for a dot on exFAT disks.
+- The app data folder is also recognised when its name, or the name of a folder above it, is written in another letter case, with characters that are not shown, or followed by a private-use character from U+F000 to U+F0FF.
+- On a macOS volume that tells upper and lower case apart, a folder in the home folder named `library`, or `Library` in any other letter case, therefore counts as app data. To read from it or write to it, list that folder in `PACKFORAI_ALLOWED_DIRS`, and list your document folders there too.
+- A folder in `PACKFORAI_ALLOWED_DIRS` whose path cannot be matched with what its folders list allows nothing.
+- On macOS and Windows, if the home folder cannot be checked (for example, a folder above it does not let you pass through, or the disk returns an error), local files are refused with the message that the home folder could not be found.
+- For an input file or a new `-o` file, if a folder on the way cannot be listed (you may pass through it but not see its contents), the names in it are taken as they were given, and the rules apply to them as written. An existing `-o` file in a folder that cannot be listed is refused.
+
+We tested these name checks on macOS 27 with APFS, HFS+, exFAT and FAT32 disk images. We did not test them on Linux, Windows or network disks.
+
 **URLs**
 
 - Only `https://`, without a user name or password in the URL.
@@ -80,7 +94,9 @@ export PACKFORAI_ALLOWED_DIRS="/Users/you/Documents:/Users/you/Downloads"
 - The file named with `-o` follows the same place rules as a local input file. It is refused if it is hidden or inside a hidden folder (such as `~/.zshrc` or `.git/config`), if it is in an app data folder (with the same three exceptions), if it is a Windows network path, or if it is outside the folders in `PACKFORAI_ALLOWED_DIRS` when that is set.
 - Symbolic links are followed, and the rules apply to the real file. The hidden and app data rules also apply to every link on the way to it: a link in a hidden or app data folder is refused even if it leads to a file in an ordinary folder. A link to a file that does not exist is refused too.
 - The output file is checked before the document is read, downloaded or uploaded, so a refused output file uses no conversion. It is checked again just before it is written; if it is refused at that point, nothing is written, but the document has already been uploaded and converted.
-- The rules are about the place only. Any file type is accepted, and an existing file in an ordinary folder is overwritten.
+- The file is written under the listed folder names. If you pass `-o DOCS/new.md` and the folder is listed as `docs`, the file is written as `docs/new.md`.
+- A new `-o` file has no listed name yet, so its own name is checked as you wrote it. It is refused if the name has a private-use character from U+F000 to U+F0FF, because some disks list such a name without that character, like the name of another file. This rule does not change how an existing `-o` file is handled.
+- Apart from that, the rules are about the place only. Any file type is accepted, and an existing file in an ordinary folder is overwritten.
 
 There is no option to skip these checks. They cover only what this tool reads, downloads and writes with `-o`: whoever writes the whole command line can also set `PACKFORAI_ALLOWED_DIRS` in it, redirect the output to any file with `>`, or use other programs.
 
