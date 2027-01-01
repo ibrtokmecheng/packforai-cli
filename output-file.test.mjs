@@ -20,8 +20,8 @@ before(async () => {
   await symlink(at(".hidden/deep/creds.json"), at("docs/link-to-hidden.md"));
   await symlink(at(".hidden/deep/new.md"), at("docs/link-to-new-hidden.md")); // leads to a file that does not exist yet
   await symlink(at("docs-other/new.md"), at("docs/link-to-new-outside.md"));
-  await symlink(at(".hidden/deep"), at("docs/folder-link"));
-  await symlink(at("docs"), at("docs-link"));
+  await symlink(at(".hidden/deep"), at("docs/folder-link"), "dir"); // Node 18 on Windows needs the type for a folder
+  await symlink(at("docs"), at("docs-link"), "dir");
   await symlink("folder-link/../peek.md", at("docs/dotdot.md")); // through the link, `..` is .hidden, not docs
   await symlink(at("loop-b"), at("loop-a"));
   await symlink(at("loop-a"), at("loop-b"));
@@ -30,8 +30,8 @@ before(async () => {
   await symlink(at("dotfiles/config"), at(".linked-config"));
   await symlink(at("dotfiles/zshrc"), at(".hidden/hook"));
   await symlink(at("dotfiles/fish"), at(".hidden/fish"));
-  await symlink(at(".hidden/deep"), at(".hidden/cur"));
-  await symlink(at(".hidden"), at("cfg")); // an ordinary name for a hidden folder
+  await symlink(at(".hidden/deep"), at(".hidden/cur"), "dir");
+  await symlink(at(".hidden"), at("cfg"), "dir"); // an ordinary name for a hidden folder
   await symlink(at(".linked-rc"), at("docs/via-rc.md"));
 });
 after(() => rm(root, { recursive: true, force: true }));
@@ -123,6 +123,8 @@ test("every folder on the way is judged under its listed name when the real path
   await refused(at("DOCS-OTHER/new.md"), /outside the folders/, { ...asTyped, allowedDirs: at("DOCS") });
 
   // App data stays app data under another letter case, of its own folder and of the home folder.
+  // The macOS rules read a path by its `/`, so they cannot be tried on a Windows path.
+  if (process.platform === "win32") return;
   const home = at("home-typed");
   await mkdir(path.join(home, "Library/Preferences"), { recursive: true });
   await mkdir(path.join(home, "Library/CloudStorage/Drive"), { recursive: true });
@@ -230,7 +232,8 @@ test("a hidden folder is opened for writing by listing it, not by listing a fold
   await refused(at(".hidden/hook"), /outside the folders listed/, { allowedDirs: at(".hidden") }); // it leads out of the list
 });
 
-test("app data in the home folder is refused, cloud drives are not", async () => {
+// On Windows the test after this one takes its place: the macOS rules read a path by its `/`.
+test("app data in the home folder is refused, cloud drives are not", { skip: process.platform === "win32" }, async () => {
   const home = at("home");
   const agents = path.join(home, "Library/LaunchAgents");
   const cloud = path.join(home, "Library/CloudStorage/Drive");
@@ -248,7 +251,7 @@ test("app data in the home folder is refused, cloud drives are not", async () =>
   // A link among the app data that leads to an ordinary folder, and a link in a cloud drive.
   await writeFile(path.join(home, "Documents/agent.plist"), "old");
   await symlink(path.join(home, "Documents/agent.plist"), path.join(agents, "linked.plist"));
-  await symlink(path.join(home, "Documents"), path.join(cloud, "shortcut"));
+  await symlink(path.join(home, "Documents"), path.join(cloud, "shortcut"), "dir");
   await refused(path.join(agents, "linked.plist"), /reached through a link that is inside the Library folder/, mac);
   assert.equal(await resolveOutputFile(path.join(cloud, "shortcut/new.md"), mac), path.join(home, "Documents/new.md"));
   // Where letter case does not matter to the system, it does not get a path past the rule either.
@@ -259,7 +262,18 @@ test("app data in the home folder is refused, cloud drives are not", async () =>
   }
 });
 
-test("a folder that opens the app data folder under another spelling is not written into", async () => {
+test("on Windows, app data in the home folder is not written into and the temporary folder is", { skip: process.platform !== "win32" }, async () => {
+  const home = at("win-home");
+  const roaming = path.join(home, "AppData", "Roaming", "App");
+  const temp = path.join(home, "AppData", "Local", "Temp");
+  for (const dir of [roaming, temp]) await mkdir(dir, { recursive: true });
+  await refused(path.join(roaming, "new.md"), /output file \(-o\) is inside the AppData folder/, { home });
+  await refused(path.join(home, "APPDATA", "roaming", "App", "new.md"), /AppData folder/, { home }); // another letter case
+  await refused(path.join(roaming, "new.md"), /AppData folder/, { home, allowedDirs: home });
+  assert.equal(await resolveOutputFile(path.join(temp, "new.md"), { home }), path.join(temp, "new.md"));
+});
+
+test("a folder that opens the app data folder under another spelling is not written into", { skip: process.platform === "win32" }, async () => {
   // The path that is about to be written is judged by placeProblem. On exFAT and FAT disks macOS can list a second
   // entry next to `Library` under another spelling, and that path then keeps the spelling that was typed.
   const home = at("home-second");
@@ -287,7 +301,8 @@ test("without a home folder nothing is written where app data cannot be told apa
   await refused(at("docs/new.md"), /home folder could not be found.*Set HOME /, { home: null, platform: "darwin" });
   await refused(at("docs/new.md"), /home folder could not be found.*Set USERPROFILE /, { home: null, platform: "win32" });
   assert.equal(await resolveOutputFile(at("docs/new.md"), { home: null, platform: "linux" }), at("docs/new.md"));
-  await refused(at(".zshrc"), /hidden/, { home: null, platform: "linux" });
+  // The Linux rules read a path by its `/`, so a hidden name in a Windows path is not seen by them.
+  if (process.platform !== "win32") await refused(at(".zshrc"), /hidden/, { home: null, platform: "linux" });
 });
 
 test("Windows network paths are refused from the text alone", async () => {
@@ -295,8 +310,10 @@ test("Windows network paths are refused from the text alone", async () => {
     await refused(output, /Network paths are not written to.*mapped drive letter/, { platform: "win32" });
   }
   // The folder exists here, so only a refusal made before the file system is asked gives this message.
-  await refused(`/${at("docs/new.md")}`, /mapped drive letter/, { platform: "win32" });
-  assert.equal(await resolveOutputFile(`/${at("docs/new.md")}`, { platform: "linux" }), at("docs/new.md"));
+  // A second slash in front of the path does that here; on Windows itself the `\\?\` form of the path does.
+  const existing = process.platform === "win32" ? `\\\\?\\${at("docs/new.md")}` : `/${at("docs/new.md")}`;
+  await refused(existing, /mapped drive letter/, { platform: "win32" });
+  if (process.platform !== "win32") assert.equal(await resolveOutputFile(existing, { platform: "linux" }), at("docs/new.md"));
 });
 
 test("writes the text, replacing what the file held", async () => {
@@ -327,7 +344,7 @@ test("a path that leads somewhere else after the check is not written to", async
   await mkdir(at("swapped-folder"));
   const inFolder = await resolveOutputFile(at("swapped-folder/out.md"));
   await rm(at("swapped-folder"), { recursive: true });
-  await symlink(at(".hidden/deep"), at("swapped-folder"));
+  await symlink(at(".hidden/deep"), at("swapped-folder"), "dir");
   await notWritten(at("swapped-folder/out.md"), inFolder);
   // ...or a link in an ordinary folder is turned to another ordinary file.
   await symlink(at("docs/old.md"), at("docs/turned.md"));

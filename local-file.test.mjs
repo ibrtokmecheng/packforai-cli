@@ -29,7 +29,7 @@ before(async () => {
   await symlink(at(".hidden/deep/creds.json"), at("docs/link-to-hidden.json"));
   await symlink(at("docs-other/report.pdf"), at("docs/link-outside.pdf"));
   await symlink(at("docs/report.pdf"), at("docs/link-ok"));
-  await symlink(at("docs"), at("docs-link"));
+  await symlink(at("docs"), at("docs-link"), "dir"); // Node 18 on Windows needs the type for a folder
 });
 after(() => rm(root, { recursive: true, force: true }));
 
@@ -137,6 +137,8 @@ test("the rules see the listed names when the real path keeps a name as it was t
   assert.equal(await read(at(".HIDDEN/DEEP/CREDS.JSON"), { allowedDirs: at(".Hidden") }), "creds.json");
 
   // App data stays app data under another letter case, of its own folder and of the home folder.
+  // The macOS rules read a path by its `/`, so they cannot be tried on a Windows path.
+  if (process.platform === "win32") return;
   const home = at("home-typed");
   for (const file of ["Library/Application Support/Claude/config.json", "Library/CloudStorage/Drive/report.pdf"]) {
     await mkdir(path.dirname(path.join(home, file)), { recursive: true });
@@ -209,7 +211,8 @@ test("a hidden folder is opened by listing it, not by listing a folder above it"
   await refused(at(".env.json"), /hidden/, { allowedDirs: root });
 });
 
-test("app data in the home folder is refused, cloud drives are not", async () => {
+// On Windows the next test takes this one's place: the macOS rules read a path by its `/`.
+test("app data in the home folder is refused, cloud drives are not", { skip: process.platform === "win32" }, async () => {
   const home = at("home");
   const settings = path.join(home, "Library/Application Support/Claude/config.json");
   const cloud = path.join(home, "Library/CloudStorage/Drive/report.pdf");
@@ -222,6 +225,22 @@ test("app data in the home folder is refused, cloud drives are not", async () =>
   await refused(settings, /Library folder/, { ...options, allowedDirs: home });
   assert.equal((await readLocalDocument(settings, { ...options, allowedDirs: path.join(home, "Library") })).filename, "config.json");
   assert.equal((await readLocalDocument(cloud, options)).filename, "report.pdf");
+});
+
+test("on Windows, app data in the home folder is refused and the temporary folder is not", { skip: process.platform !== "win32" }, async () => {
+  const home = at("win-home");
+  const settings = path.join(home, "AppData", "Roaming", "Claude", "config.json");
+  const temp = path.join(home, "AppData", "Local", "Temp", "report.pdf");
+  for (const file of [settings, temp]) {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, SECRET);
+  }
+  const options = { home };
+  await refused(settings, /AppData folder.*limits reading and writing to only/, options);
+  await refused(path.join(home, "APPDATA", "roaming", "Claude", "config.json"), /AppData folder/, options); // another letter case
+  await refused(settings, /AppData folder/, { ...options, allowedDirs: home });
+  assert.equal((await readLocalDocument(settings, { ...options, allowedDirs: path.join(home, "AppData", "Roaming") })).filename, "config.json");
+  assert.equal((await readLocalDocument(temp, options)).filename, "report.pdf");
 });
 
 test("app data rules per platform", () => {
@@ -300,7 +319,7 @@ test("a second entry in the home folder under another spelling of the app data f
   const settings = "Application Support/Claude/config.json";
   await mkdir(path.dirname(path.join(home, "Library", settings)), { recursive: true });
   await writeFile(path.join(home, "Library", settings), SECRET);
-  await symlink(path.join(home, "Library"), path.join(home, "Library\uf000"));
+  await symlink(path.join(home, "Library"), path.join(home, "Library\uf000"), "dir");
   const typed = path.join(home, "Library\uf000", settings);
   assert.equal(await underListedNames(typed), typed); // the name is in the list, so the listed names do not help
   const mac = { realPath: async (file) => ((await lstat(file)), file), home, platform: "darwin" };
@@ -316,8 +335,10 @@ test("Windows network paths are refused from the text alone", async () => {
   }
   for (const input of ["Z:\\report.pdf", "C:/docs/report.pdf", "\\docs\\report.pdf", "report.pdf"]) assert.ok(!isWindowsNetworkPath(input, "win32"), input);
   // The file exists here, so only a refusal made before the file system is asked gives this message.
-  await refused(`/${at("docs/report.pdf")}`, /mapped drive letter/, { platform: "win32" });
-  assert.equal((await readLocalDocument(`/${at("docs/report.pdf")}`, { platform: "linux" })).filename, "report.pdf");
+  // A second slash in front of the path does that here; on Windows itself the `\\?\` form of the path does.
+  const existing = process.platform === "win32" ? `\\\\?\\${at("docs/report.pdf")}` : `/${at("docs/report.pdf")}`;
+  await refused(existing, /mapped drive letter/, { platform: "win32" });
+  if (process.platform !== "win32") assert.equal((await readLocalDocument(existing, { platform: "linux" })).filename, "report.pdf");
 });
 
 test("folder comparison uses whole path parts, on Windows too", () => {
@@ -356,5 +377,6 @@ test("the home folder comes from the system's user record when HOME is unusable"
   await refused(at("docs/report.pdf"), /home folder could not be found.*Set HOME /, { home: null, platform: "darwin" });
   await refused(at("docs/report.pdf"), /home folder could not be found.*Set USERPROFILE /, { home: null, platform: "win32" });
   assert.equal((await readLocalDocument(at("docs/report.pdf"), { home: null, platform: "linux" })).filename, "report.pdf");
-  await refused(at(".env.json"), /hidden/, { home: null, platform: "linux" });
+  // The Linux rules read a path by its `/`, so a hidden name in a Windows path is not seen by them.
+  if (process.platform !== "win32") await refused(at(".env.json"), /hidden/, { home: null, platform: "linux" });
 });

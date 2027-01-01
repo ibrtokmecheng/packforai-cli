@@ -10,6 +10,9 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SECRET = "top-secret-content";
+// Node 18 prints this when a document is uploaded: its fetch uses a File class that was still experimental there. The
+// lines are Node's, not the CLI's, and the conversion is not affected.
+const NODE_18_FILE_WARNING = /^\(node:\d+\) ExperimentalWarning: buffer\.File [^\n]*\n\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\n/m;
 
 async function listen(t, handler) {
   const server = http.createServer(handler);
@@ -53,7 +56,7 @@ async function setup(t) {
       let stderr = "";
       child.stdout.on("data", (data) => (stdout += data));
       child.stderr.on("data", (data) => (stderr += data));
-      child.on("close", (code) => done({ code, stdout, stderr }));
+      child.on("close", (code) => done({ code, stdout, stderr: stderr.replace(NODE_18_FILE_WARNING, "") }));
     });
   return { dir, appData, apiPort, requests, uploads, run };
 }
@@ -62,7 +65,7 @@ test("a refused input exits with 1, prints only the reason and never reaches the
   const { dir, appData, apiPort, requests, run } = await setup(t);
   const inDir = (...parts) => path.join(dir, ...parts);
   const cases = [
-    ["/etc/hosts", /Unsupported file type/],
+    [inDir("id_rsa"), /Unsupported file type/],
     [dir, /Unsupported file type/],
     [inDir("missing.pdf"), /not found/],
     [inDir(".secret.json"), /hidden/],
@@ -82,6 +85,7 @@ test("a refused input exits with 1, prints only the reason and never reaches the
   ];
   if (process.platform !== "linux") cases.push([path.join(appData, "x.json"), /where apps keep their data/]); // Linux has no such folder
   if (process.platform !== "win32") {
+    cases.push(["/etc/hosts", /Unsupported file type/]); // a file outside the home folder
     execFileSync("mkfifo", [inDir("pipe.pdf")]); // opening a pipe would wait forever
     cases.push([inDir("pipe.pdf"), /regular file/]);
   }
