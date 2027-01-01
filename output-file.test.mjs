@@ -84,8 +84,18 @@ test("a file or a link is judged under the name its folder lists, whatever name 
   await assert.rejects(listedName(at("docs"), "."), NameNotListedError);
   assert.deepEqual(await outputPath(at("docs/via-rc.md")), { target: at("dotfiles/zshrc"), links: [at("docs/via-rc.md"), at(".linked-rc")] });
   assert.deepEqual(await outputPath(at("cfg/fish/new.fish")), { target: at("dotfiles/fish/new.fish"), links: [at("cfg"), at(".hidden/fish")] });
-  // Where the system takes another letter case for the same name.
-  if (!(await lstat(at("DOCS/OLD.MD")).catch(() => null))) return;
+  // A name on the way that its folder does not list under any name: nothing can be checked.
+  await refused(at("docs/new.md"), /A name in the output path \(-o\) could not be found in its folder as it was given/, {
+    realPath: async () => `${at("docs")}${path.sep}.`
+  });
+});
+
+// The tests that need a system where another letter case opens the same name are skipped elsewhere.
+const OTHER_CASE = "this file system tells letter case apart";
+const opensInAnotherCase = async () => Boolean(await lstat(at("DOCS/OLD.MD")).catch(() => null));
+
+test("a file or a link named in another letter case is judged under the listed name", async (t) => {
+  if (!(await opensInAnotherCase())) return t.skip(OTHER_CASE);
   assert.equal(await listedName(at("docs"), "OLD.MD"), "old.md");
   assert.equal(await listedName(root, "DOTFILES"), "dotfiles");
   assert.equal(await listedName(root, ".LINKED-RC"), ".linked-rc");
@@ -98,10 +108,10 @@ test("a file or a link is judged under the name its folder lists, whatever name 
   assert.deepEqual(await outputPath(at("CFG/HOOK")), { target: at("dotfiles/zshrc"), links: [at("cfg"), at(".hidden/hook")] });
 });
 
-test("every folder on the way is judged under its listed name when the real path keeps a name as it was typed", async () => {
+test("every folder on the way is judged under its listed name when the real path keeps a name as it was typed", async (t) => {
   // macOS does that on exFAT and FAT disks. Here the real path is left as typed, where the system takes another letter
   // case for the same name.
-  if (!(await lstat(at("DOCS/OLD.MD")).catch(() => null))) return;
+  if (!(await opensInAnotherCase())) return t.skip(OTHER_CASE);
   const asTyped = { realPath: async (file) => ((await lstat(file)), file) };
   assert.equal(await resolveOutputFile(at("DOCS/new.md"), asTyped), at("docs/new.md"));
   assert.equal(await resolveOutputFile(at("DOCS/OLD.MD"), asTyped), at("docs/old.md"));
@@ -120,10 +130,21 @@ test("every folder on the way is judged under its listed name when the real path
   await refused(path.join(home, "LIBRARY/preferences/new.plist"), /Library folder/, mac);
   await refused(at("HOME-TYPED/library/Preferences/new.plist"), /Library folder/, { ...mac, home: at("Home-Typed") });
   assert.equal(await resolveOutputFile(path.join(home, "LIBRARY/cloudstorage/DRIVE/new.md"), mac), path.join(home, "Library/CloudStorage/Drive/new.md"));
-  // A name on the way that its folder does not list under any name: nothing can be checked.
-  await refused(at("docs/new.md"), /A name in the output path \(-o\) could not be found in its folder as it was given/, {
-    realPath: async () => `${at("docs")}${path.sep}.`
-  });
+});
+
+test("a home folder that cannot be checked counts as not found; one that does not exist holds no file", async () => {
+  const mac = { home: at("docs"), platform: "darwin" };
+  assert.equal(await resolveOutputFile(at("docs/new.md"), mac), at("docs/new.md"));
+  // It exists, but a name on its path opens something that its folder does not list.
+  const listedElsewhere = async (file) => (file === `${at("docs")}${path.sep}.` ? file : realpath(file));
+  await refused(at("docs/new.md"), /home folder could not be found/, { ...mac, home: `${at("docs")}${path.sep}.`, realPath: listedElsewhere });
+  // It cannot be looked at.
+  const unreadable = async (file) => {
+    if (file === at("dotfiles")) throw Object.assign(new Error("input/output error"), { code: "EIO" });
+    return realpath(file);
+  };
+  await refused(at("docs/new.md"), /home folder could not be found/, { ...mac, home: at("dotfiles"), realPath: unreadable });
+  assert.equal(await resolveOutputFile(at("docs/new.md"), { ...mac, home: at("no-such-folder") }), at("docs/new.md"));
 });
 
 test("a folder that cannot be listed: a new file keeps its folder's name as given, an existing file is refused", { skip: process.platform === "win32" }, async () => {

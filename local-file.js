@@ -117,6 +117,11 @@ export async function listedName(folder, name) {
   throw new NameNotListedError();
 }
 
+/** Whether `error` says that nothing is there: the path does not exist, or a part of it is not a folder. */
+function isMissing(error) {
+  return ["ENOENT", "ENOTDIR"].includes(error?.code);
+}
+
 /** `file`, a real path, with every part under the name its folder lists. */
 export async function underListedNames(file) {
   const root = path.parse(file).root;
@@ -150,9 +155,9 @@ export async function placeProblem(
   let roots = allowedDirs?.trim() ? await listedFoldersContaining(file, allowedDirs, platform, listedRealPath) : [null];
   if (!roots.length && !passingThrough) return { reason: "outside" };
   if (!roots.length) roots = [null];
-  // The home folder under its listed names, like the file. One that does not exist holds no file; one that exists but
-  // cannot be put under those names counts as not found.
-  const realHome = home === null ? null : await listedRealPath(home).catch((error) => (error instanceof NameNotListedError ? null : home));
+  // The home folder under its listed names, like the file. One that does not exist holds no file, so it stays as given;
+  // one that cannot be looked at, or cannot be put under those names, counts as not found.
+  const realHome = home === null ? null : await listedRealPath(home).catch((error) => (isMissing(error) ? home : null));
   if (realHome === null && appDataFolder(platform)) {
     // Without the home folder, app data cannot be told apart from documents.
     return { reason: "no-home", variable: platform === "win32" ? "USERPROFILE" : "HOME" };

@@ -108,17 +108,23 @@ test("a path is put under the names its folders list, whatever names open it", a
     assert.equal(await listedName(at("docs"), composed.normalize("NFD")), composed);
     assert.equal(await underListedNames(at("docs", composed.normalize("NFD"))), at("docs", composed));
   }
-  // Where the system takes another letter case for the same name.
-  if (!(await lstat(at("DOCS/REPORT.PDF")).catch(() => null))) return;
+});
+
+// The tests that need a system where another letter case opens the same name are skipped elsewhere.
+const OTHER_CASE = "this file system tells letter case apart";
+const opensInAnotherCase = async () => Boolean(await lstat(at("DOCS/REPORT.PDF")).catch(() => null));
+
+test("a name in another letter case is put under the listed one", async (t) => {
+  if (!(await opensInAnotherCase())) return t.skip(OTHER_CASE);
   assert.equal(await listedName(at("docs"), "REPORT.PDF"), "report.pdf");
   assert.equal(await underListedNames(at("DOCS/REPORT.PDF")), at("docs/report.pdf"));
   assert.equal(await underListedNames(at(".HIDDEN/Deep/CREDS.json")), at(".hidden/deep/creds.json"));
 });
 
-test("the rules see the listed names when the real path keeps a name as it was typed", async () => {
+test("the rules see the listed names when the real path keeps a name as it was typed", async (t) => {
   // macOS does that on exFAT and FAT disks. Here the real path is left as typed, where the system takes another letter
   // case for the same name.
-  if (!(await lstat(at("DOCS/REPORT.PDF")).catch(() => null))) return;
+  if (!(await opensInAnotherCase())) return t.skip(OTHER_CASE);
   const asTyped = { realPath: async (file) => ((await lstat(file)), file) };
   const read = async (file, options) => (await readLocalDocument(file, { ...asTyped, ...options })).filename;
   assert.equal(await read(at("DOCS/REPORT.PDF")), "report.pdf"); // opened, and named, as its folder lists it
@@ -141,8 +147,20 @@ test("the rules see the listed names when the real path keeps a name as it was t
   await refused(at("HOME-TYPED/library/Application Support/Claude/config.json"), /Library folder/, { ...mac, home: at("Home-Typed") });
   await refused(path.join(home, "library/Application Support/Claude/config.json"), /Library folder/, { ...mac, allowedDirs: at("HOME-TYPED") });
   assert.equal(await read(path.join(home, "LIBRARY/cloudstorage/Drive/report.pdf"), mac), "report.pdf");
-  // A home folder that exists but cannot be put under its listed names counts as not found.
-  await refused(at("docs/report.pdf"), /home folder could not be found/, { home: `${at("docs")}${path.sep}.`, platform: "darwin", realPath: async (file) => file });
+});
+
+test("a home folder that cannot be checked counts as not found; one that does not exist holds no file", async () => {
+  const mac = { home: at("docs"), platform: "darwin" };
+  assert.equal((await readLocalDocument(at("docs/report.pdf"), mac)).filename, "report.pdf");
+  // It exists, but a name on its path opens something that its folder does not list.
+  await refused(at("docs/report.pdf"), /home folder could not be found/, { ...mac, home: `${at("docs")}${path.sep}.`, realPath: async (file) => file });
+  // It cannot be looked at.
+  const unreadable = async (file) => {
+    if (file === mac.home) throw Object.assign(new Error("input/output error"), { code: "EIO" });
+    return realpath(file);
+  };
+  await refused(at("docs/report.pdf"), /home folder could not be found/, { ...mac, realPath: unreadable });
+  assert.equal((await readLocalDocument(at("docs/report.pdf"), { ...mac, home: at("no-such-folder") })).filename, "report.pdf");
 });
 
 test("a folder that cannot be listed leaves its names as they are given, and the other rules still apply", { skip: process.platform === "win32" }, async () => {
