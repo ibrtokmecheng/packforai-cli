@@ -252,6 +252,53 @@ test("app data rules per platform", () => {
   }
 });
 
+test("the app data folder also counts under other spellings that can open it", () => {
+  const mac = (file, root = null, home = "/Users/me") => protectedPlace(file, home, root, "darwin");
+  // Another letter case, characters that are not shown, and a private-use character from U+F000 to U+F0FF with what
+  // follows it.
+  const spellings = ["library", "LIBRARY", "LibrarY", "\ufeffLibrary", "Library\u200c", "Lib\u200drary", "Library\uf000", "library\uf02a.md", "LIBRARY\uf000x"];
+  for (const name of spellings) {
+    assert.match(mac(`/Users/me/${name}/Preferences/x.json`), /Library/, JSON.stringify(name));
+    assert.match(mac(`/Users/me/${name}/Preferences/x.json`, "/Users/me"), /Library/, JSON.stringify(name));
+    assert.match(mac(`/Users/me/${name}/new.md`), /Library/, JSON.stringify(name)); // a file directly in it
+  }
+  // The names on the home folder's own path count the same way.
+  assert.match(mac("/Volumes/USB/EV/library/x.json", null, "/Volumes/usb/ev"), /Library/);
+  assert.match(mac("/Volumes/usb/ev\uf000/Library/x.json", null, "/Volumes/usb/ev"), /Library/);
+  // Other names stay other names.
+  for (const name of ["Lib\uf000rary", "\uf000Library", "Libraries", "Librar", "Library2"]) {
+    assert.equal(mac(`/Users/me/${name}/x.pdf`), null, JSON.stringify(name));
+  }
+  assert.equal(mac("/Users/me/Documents/library/x.pdf"), null);
+  assert.equal(mac("/Users/me/library"), null); // the folder itself is not a file inside it
+  // The cloud drives are open under their usual names only.
+  assert.equal(mac("/Users/me/Library/CloudStorage/Drive/x.pdf"), null);
+  assert.match(mac("/Users/me/library/CloudStorage/Drive/x.pdf"), /Library/);
+  // Listing the folder itself, or one inside it, still opens it, however it is spelled there.
+  assert.equal(mac("/Users/me/library/Preferences/x.json", "/Users/me/library"), null);
+  assert.equal(mac("/Users/me/library/Preferences/x.json", "/Users/me/library/Preferences"), null);
+
+  const windows = (file, root = null) => protectedPlace(file, "C:\\Users\\me", root, "win32");
+  assert.match(windows("C:\\Users\\me\\\u200bAppData\\Roaming\\x.json"), /AppData/);
+  assert.match(windows("C:\\Users\\me\\APPDATA\uf000\\Roaming\\x.json"), /AppData/);
+  assert.equal(windows("C:\\Users\\me\\AppData\\Local\\Temp\\x.pdf"), null);
+});
+
+test("a second entry in the home folder under another spelling of the app data folder does not open it", { skip: process.platform === "win32" }, async () => {
+  // On exFAT and FAT disks macOS can list such an entry: its name then opens the real folder, and the real path keeps
+  // the name as it was typed. A link under that name stands in for it here, with the real path left as typed.
+  const home = at("home-second");
+  const settings = "Application Support/Claude/config.json";
+  await mkdir(path.dirname(path.join(home, "Library", settings)), { recursive: true });
+  await writeFile(path.join(home, "Library", settings), SECRET);
+  await symlink(path.join(home, "Library"), path.join(home, "Library\uf000"));
+  const typed = path.join(home, "Library\uf000", settings);
+  assert.equal(await underListedNames(typed), typed); // the name is in the list, so the listed names do not help
+  const mac = { realPath: async (file) => ((await lstat(file)), file), home, platform: "darwin" };
+  await refused(typed, /Library folder/, mac);
+  await refused(typed, /Library folder/, { ...mac, allowedDirs: home });
+});
+
 test("Windows network paths are refused from the text alone", async () => {
   const share = "\\\\server\\share\\report.pdf";
   for (const input of [share, "//server/share/report.pdf", "\\/server/share/report.pdf", "\\\\?\\UNC\\server\\share\\report.pdf"]) {

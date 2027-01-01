@@ -74,13 +74,39 @@ export function protectedPlace(file, home, root, platform = process.platform) {
   if (!folder) return null;
   const appData = `${withoutDataVolume(home, platform)}/${folder}`;
   const isBelow = (dir) => Boolean(partsBelow(dir, withoutDataVolume(file, platform), platform)?.length);
-  if (!isBelow(appData)) return null;
+  // The folder also counts under other spellings that can open it (`spellingKey`), not only under its listed name.
+  if (!isInsideInAnySpelling(appData, withoutDataVolume(file, platform), platform)) return null;
   // Ordinary documents live here too: iCloud Drive (with the iCloud folders of apps) and other cloud drives on macOS,
-  // the temporary folder on Windows.
+  // the temporary folder on Windows. These are still compared as plain names, so only their usual names open them.
   const open = platform === "darwin" ? ["Mobile Documents", "CloudStorage"] : ["Local/Temp"];
   if (open.some((dir) => isBelow(`${appData}/${dir}`))) return null;
-  if (root !== null && partsBelow(appData, withoutDataVolume(root, platform), platform)) return null;
+  if (root !== null && isInsideInAnySpelling(appData, withoutDataVolume(root, platform), platform, true)) return null;
   return `inside the ${folder} folder, where apps keep their data`;
+}
+
+// The listed name of a folder is not always the only name in the list that opens it. On exFAT and FAT disks macOS lists
+// a file whose name ends in U+F000 without that character, so a home folder can list `library` next to `Library`, and
+// `library/...` then opens the real `Library`. A folder that cannot be listed leaves a name as it was typed, too. So the
+// app data folder is compared the way such file systems compare names: without the characters that are not shown, up to
+// the first private-use character from U+F000 to U+F0FF (on exFAT macOS opens a name as if it ended at U+F000 or
+// U+F02A), in one form for accented letters and in one letter case. Upper case comes first, as in the tables those
+// disks use. On a volume that tells letter case apart, a folder such as `~/library` therefore counts as app data as well.
+function spellingKey(name) {
+  return name
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+    .replace(/[\uF000-\uF0FF].*$/su, "")
+    .normalize("NFC")
+    .toUpperCase()
+    .toLowerCase();
+}
+
+/** Whether `file` is inside `dir`, or is `dir` itself with `orSame`, when every name is compared by its `spellingKey`. */
+function isInsideInAnySpelling(dir, file, platform, orSame = false) {
+  const flavor = platform === "win32" ? path.win32 : path.posix;
+  const keys = (value) => flavor.normalize(value).split(flavor.sep).filter(Boolean).map(spellingKey);
+  const dirKeys = keys(dir);
+  const fileKeys = keys(file);
+  return fileKeys.length >= dirKeys.length + (orSame ? 0 : 1) && dirKeys.every((key, index) => key === fileKeys[index]);
 }
 
 // Characters that are not shown do not count: some file systems (HFS+ on macOS) skip them when they look a name up, so
