@@ -3,7 +3,7 @@
 ## Versions
 
 Security fixes go into the newest version on npm. Older versions are not updated. The
-[release notes](https://github.com/ibrtokmecheng/packforai-cli/releases) say what each version fixed.
+[release notes](https://github.com/ibrtokmecheng/packforai-cli/releases) say what changed in each version.
 
 ## Reporting a security problem
 

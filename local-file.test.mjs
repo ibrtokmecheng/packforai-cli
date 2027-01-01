@@ -289,6 +289,8 @@ test("the app data folder also counts under other spellings that can open it", (
   assert.equal(sharp("C:\\Users\\GRO\u1e9e\\AppData\\Roaming\\x.json", "C:\\Users\\GRO\u1e9e\\AppData\\Roaming"), null);
   assert.equal(sharp("C:\\Users\\GRO\u1e9e\\AppData\\Local\\Temp\\x.pdf"), null);
   assert.equal(sharp("C:\\Users\\GRO\u1e9e\\Documents\\x.pdf"), null);
+  // Listing the app data folder opens it when the list writes the other form, too.
+  assert.equal(sharp("C:\\Users\\Gro\u00df\\AppData\\Roaming\\x.json", "C:\\Users\\GRO\u1e9e\\AppData"), null);
 });
 
 test("a second entry in the home folder under another spelling of the app data folder does not open it", { skip: process.platform === "win32" }, async () => {
