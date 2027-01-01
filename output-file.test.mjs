@@ -3,7 +3,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFil
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
-import { listedName, NameNotListedError } from "./local-file.js";
+import { listedName, NameNotListedError, placeProblem } from "./local-file.js";
 import { outputPath, OutputRejectedError, resolveOutputFile, writeOutputFile, writeWithoutFollowing } from "./output-file.js";
 
 let root;
@@ -74,7 +74,7 @@ test("refuses a hidden file and anything inside a hidden folder, new or existing
   // U+F029 is written to an exFAT disk as a dot, so a new file with that name would be a hidden one.
   await refused(at("\uf029zshenv"), /hidden/);
   await refused(at("docs/\u200c\uf029new.md"), /hidden/);
-  assert.equal(await resolveOutputFile(at("docs/a\uf029b.md")), at("docs/a\uf029b.md"));
+  await refused(at("docs/a\uf029b.md"), /private-use character/); // not hidden, but no new name gets such a character
 });
 
 test("a file or a link is judged under the name its folder lists, whatever name opens it", async () => {
@@ -257,6 +257,30 @@ test("app data in the home folder is refused, cloud drives are not", async () =>
     await refused(shouted, /reached through a link that is inside the Library folder/, mac);
     await refused(path.join(home, "LIBRARY/launchagents/new.plist"), /output file \(-o\) is inside the Library folder/, mac);
   }
+});
+
+test("a folder that opens the app data folder under another spelling is not written into", async () => {
+  // The path that is about to be written is judged by placeProblem. On exFAT and FAT disks macOS can list a second
+  // entry next to `Library` under another spelling, and that path then keeps the spelling that was typed.
+  const home = at("home-second");
+  await mkdir(path.join(home, "Library"), { recursive: true });
+  const mac = { home, platform: "darwin" };
+  for (const name of ["library", "LIBRARY", "Library\uf000"]) {
+    const problem = await placeProblem(path.join(home, name, "run-me.plist"), mac);
+    assert.match(problem?.place ?? "", /Library folder/, JSON.stringify(name));
+  }
+  assert.equal(await placeProblem(path.join(home, "Documents", "new.md"), mac), null);
+});
+
+test("refuses a new file whose name has a private-use character from U+F000 to U+F0FF", async () => {
+  // On exFAT and FAT disks macOS lists a file whose name ends in U+F000 without that character, like another file.
+  for (const name of ["report\uf000.md", "library\uf000", "report.md\uf02a", "\uf0ffreport.md"]) {
+    await refused(at("docs", name), /private-use character/);
+  }
+  assert.equal(await resolveOutputFile(at("docs/report\uf8ff.md")), at("docs/report\uf8ff.md")); // outside that range
+  // A file that is there is handled as before. Here its folder lists it under that name, so it can be written.
+  await writeFile(at("docs/kept\uf000.md"), "old");
+  assert.equal(await resolveOutputFile(at("docs/kept\uf000.md")), at("docs/kept\uf000.md"));
 });
 
 test("without a home folder nothing is written where app data cannot be told apart", async () => {

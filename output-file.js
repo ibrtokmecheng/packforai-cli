@@ -64,6 +64,10 @@ export async function resolveOutputFile(
         LEAVE_TO_USER
     );
   }
+  // A new file is not in its folder's list yet, so only the name as it is written can be judged. On exFAT and FAT disks
+  // macOS lists a file whose name ends in U+F000 without that character: a new `library` + U+F000 in the home folder
+  // would be listed as a second `library`. No new name gets a character from U+F000 to U+F0FF.
+  if (/[\uF000-\uF0FF]/u.test(path.basename(target)) && !(await lstat(target).catch(() => null))) throw privateUseName();
   return target;
 }
 
@@ -203,6 +207,14 @@ function nameNotListed() {
   return new OutputRejectedError(
     "A name in the output path (-o) could not be found in its folder as it was given, so the path could not be checked " +
       "and nothing was converted or written. Give every name exactly as its folder lists it."
+  );
+}
+
+function privateUseName() {
+  return new OutputRejectedError(
+    "The name of the new output file (-o) has a private-use character (U+F000 to U+F0FF). Some disks list such a name " +
+      "without that character, like the name of another file, so nothing was converted or written. Give the file " +
+      "another name."
   );
 }
 
