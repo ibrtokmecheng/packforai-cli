@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
 import { InputRejectedError, MAX_DOCUMENT_BYTES } from "./document-rules.js";
-import { hasSupportedExtension, homeFolder, isWindowsNetworkPath, partsBelow, protectedPlace, readLocalDocument } from "./local-file.js";
+import {
+  hasSupportedExtension,
+  homeFolder,
+  isWindowsNetworkPath,
+  listedName,
+  NameNotListedError,
+  partsBelow,
+  protectedPlace,
+  readLocalDocument,
+  underListedNames
+} from "./local-file.js";
 
 let root;
 const at = (...parts) => path.join(root, ...parts);
@@ -78,6 +88,75 @@ test("refuses hidden files and anything inside hidden folders", async () => {
   assert.match(protectedPlace("/Volumes/usb/\uf029zshenv", "/Users/me", null, "darwin"), /hidden/);
   assert.match(protectedPlace("/Volumes/usb/\u200c\uf029ssh/config", "/Users/me", null, "darwin"), /hidden/);
   assert.equal(protectedPlace("/Volumes/usb/report\uf029final.pdf", "/Users/me", null, "darwin"), null);
+});
+
+test("a path is put under the names its folders list, whatever names open it", async () => {
+  assert.equal(await listedName(at("docs"), "report.pdf"), "report.pdf");
+  await assert.rejects(listedName(at("docs"), "missing.pdf"), { code: "ENOENT" });
+  // A name that opens something the folder does not list is never passed on as it was given.
+  await assert.rejects(listedName(at("docs"), "."), NameNotListedError);
+  assert.equal(await underListedNames(at("docs/report.pdf")), at("docs/report.pdf"));
+  assert.equal(await underListedNames(path.parse(root).root), path.parse(root).root);
+  const notListed = `${at("docs")}${path.sep}.${path.sep}report.pdf`; // `.` opens the folder itself, which it does not list
+  await assert.rejects(underListedNames(notListed), NameNotListedError);
+  await refused(at("docs/report.pdf"), /could not be found in its folder under the name that was given/, { realPath: async () => notListed });
+
+  // Where the system takes another way to write an accented letter for the same name.
+  const composed = "\u00d6zet \u0130\u015f.json";
+  await writeFile(at("docs", composed), "document");
+  if (await lstat(at("docs", composed.normalize("NFD"))).catch(() => null)) {
+    assert.equal(await listedName(at("docs"), composed.normalize("NFD")), composed);
+    assert.equal(await underListedNames(at("docs", composed.normalize("NFD"))), at("docs", composed));
+  }
+  // Where the system takes another letter case for the same name.
+  if (!(await lstat(at("DOCS/REPORT.PDF")).catch(() => null))) return;
+  assert.equal(await listedName(at("docs"), "REPORT.PDF"), "report.pdf");
+  assert.equal(await underListedNames(at("DOCS/REPORT.PDF")), at("docs/report.pdf"));
+  assert.equal(await underListedNames(at(".HIDDEN/Deep/CREDS.json")), at(".hidden/deep/creds.json"));
+});
+
+test("the rules see the listed names when the real path keeps a name as it was typed", async () => {
+  // macOS does that on exFAT and FAT disks. Here the real path is left as typed, where the system takes another letter
+  // case for the same name.
+  if (!(await lstat(at("DOCS/REPORT.PDF")).catch(() => null))) return;
+  const asTyped = { realPath: async (file) => ((await lstat(file)), file) };
+  const read = async (file, options) => (await readLocalDocument(file, { ...asTyped, ...options })).filename;
+  assert.equal(await read(at("DOCS/REPORT.PDF")), "report.pdf"); // opened, and named, as its folder lists it
+  await refused(at(".ENV.JSON"), /hidden/, asTyped);
+
+  // The folder list is compared under listed names, whichever way the folders are written there.
+  assert.equal(await read(at("DOCS/REPORT.PDF"), { allowedDirs: at("Docs") }), "report.pdf");
+  await refused(at("DOCS-OTHER/REPORT.PDF"), /PACKFORAI_ALLOWED_DIRS/, { ...asTyped, allowedDirs: at("DOCS") });
+  await refused(at(".HIDDEN/DEEP/CREDS.JSON"), /hidden/, { ...asTyped, allowedDirs: root.toUpperCase() });
+  assert.equal(await read(at(".HIDDEN/DEEP/CREDS.JSON"), { allowedDirs: at(".Hidden") }), "creds.json");
+
+  // App data stays app data under another letter case, of its own folder and of the home folder.
+  const home = at("home-typed");
+  for (const file of ["Library/Application Support/Claude/config.json", "Library/CloudStorage/Drive/report.pdf"]) {
+    await mkdir(path.dirname(path.join(home, file)), { recursive: true });
+    await writeFile(path.join(home, file), SECRET);
+  }
+  const mac = { ...asTyped, home, platform: "darwin" };
+  await refused(path.join(home, "LIBRARY/application support/Claude/config.json"), /Library folder/, mac);
+  await refused(at("HOME-TYPED/library/Application Support/Claude/config.json"), /Library folder/, { ...mac, home: at("Home-Typed") });
+  await refused(path.join(home, "library/Application Support/Claude/config.json"), /Library folder/, { ...mac, allowedDirs: at("HOME-TYPED") });
+  assert.equal(await read(path.join(home, "LIBRARY/cloudstorage/Drive/report.pdf"), mac), "report.pdf");
+  // A home folder that exists but cannot be put under its listed names counts as not found.
+  await refused(at("docs/report.pdf"), /home folder could not be found/, { home: `${at("docs")}${path.sep}.`, platform: "darwin", realPath: async (file) => file });
+});
+
+test("a folder that cannot be listed leaves its names as they are given, and the other rules still apply", { skip: process.platform === "win32" }, async () => {
+  await mkdir(at("no-list/inner"), { recursive: true });
+  await writeFile(at("no-list/inner/report.pdf"), "document");
+  await writeFile(at("no-list/.env.json"), SECRET);
+  await chmod(at("no-list"), 0o300); // may be passed through and written to, not listed
+  try {
+    assert.equal(await underListedNames(at("no-list/inner/report.pdf")), at("no-list/inner/report.pdf"));
+    assert.equal((await readLocalDocument(at("no-list/inner/report.pdf"))).filename, "report.pdf");
+    await refused(at("no-list/.env.json"), /hidden/);
+  } finally {
+    await chmod(at("no-list"), 0o700);
+  }
 });
 
 test("judges a symbolic link by the file it points to", async () => {

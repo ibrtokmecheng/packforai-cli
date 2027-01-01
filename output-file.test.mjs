@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
-import { listedName, outputPath, OutputRejectedError, resolveOutputFile, writeOutputFile, writeWithoutFollowing } from "./output-file.js";
+import { listedName, NameNotListedError } from "./local-file.js";
+import { outputPath, OutputRejectedError, resolveOutputFile, writeOutputFile, writeWithoutFollowing } from "./output-file.js";
 
 let root;
 const at = (...parts) => path.join(root, ...parts);
@@ -80,7 +81,7 @@ test("a file or a link is judged under the name its folder lists, whatever name 
   assert.equal(await listedName(at("docs"), "old.md"), "old.md");
   await assert.rejects(listedName(at("docs"), "missing.md"), { code: "ENOENT" });
   // A name that opens something the folder does not list is never passed on as it was given.
-  await assert.rejects(listedName(at("docs"), "."), (error) => error instanceof OutputRejectedError && /could not be found in its folder/.test(error.message));
+  await assert.rejects(listedName(at("docs"), "."), NameNotListedError);
   assert.deepEqual(await outputPath(at("docs/via-rc.md")), { target: at("dotfiles/zshrc"), links: [at("docs/via-rc.md"), at(".linked-rc")] });
   assert.deepEqual(await outputPath(at("cfg/fish/new.fish")), { target: at("dotfiles/fish/new.fish"), links: [at("cfg"), at(".hidden/fish")] });
   // Where the system takes another letter case for the same name.
@@ -95,6 +96,48 @@ test("a file or a link is judged under the name its folder lists, whatever name 
   await refused(at("CFG/HOOK"), /reached through a link that is hidden/);
   assert.deepEqual(await outputPath(at("DOCS/VIA-RC.MD")), { target: at("dotfiles/zshrc"), links: [at("docs/via-rc.md"), at(".linked-rc")] });
   assert.deepEqual(await outputPath(at("CFG/HOOK")), { target: at("dotfiles/zshrc"), links: [at("cfg"), at(".hidden/hook")] });
+});
+
+test("every folder on the way is judged under its listed name when the real path keeps a name as it was typed", async () => {
+  // macOS does that on exFAT and FAT disks. Here the real path is left as typed, where the system takes another letter
+  // case for the same name.
+  if (!(await lstat(at("DOCS/OLD.MD")).catch(() => null))) return;
+  const asTyped = { realPath: async (file) => ((await lstat(file)), file) };
+  assert.equal(await resolveOutputFile(at("DOCS/new.md"), asTyped), at("docs/new.md"));
+  assert.equal(await resolveOutputFile(at("DOCS/OLD.MD"), asTyped), at("docs/old.md"));
+  assert.equal(await resolveOutputFile(at("DOTFILES/CONFIG/new.md"), asTyped), at("dotfiles/config/new.md"));
+  await refused(at(".HIDDEN/DEEP/new.md"), /hidden/, asTyped);
+
+  // The folder list is compared under listed names, whichever way the folders are written there.
+  assert.equal(await resolveOutputFile(at("DOCS/new.md"), { ...asTyped, allowedDirs: at("Docs") }), at("docs/new.md"));
+  await refused(at("DOCS-OTHER/new.md"), /outside the folders/, { ...asTyped, allowedDirs: at("DOCS") });
+
+  // App data stays app data under another letter case, of its own folder and of the home folder.
+  const home = at("home-typed");
+  await mkdir(path.join(home, "Library/Preferences"), { recursive: true });
+  await mkdir(path.join(home, "Library/CloudStorage/Drive"), { recursive: true });
+  const mac = { ...asTyped, home, platform: "darwin" };
+  await refused(path.join(home, "LIBRARY/preferences/new.plist"), /Library folder/, mac);
+  await refused(at("HOME-TYPED/library/Preferences/new.plist"), /Library folder/, { ...mac, home: at("Home-Typed") });
+  assert.equal(await resolveOutputFile(path.join(home, "LIBRARY/cloudstorage/DRIVE/new.md"), mac), path.join(home, "Library/CloudStorage/Drive/new.md"));
+  // A name on the way that its folder does not list under any name: nothing can be checked.
+  await refused(at("docs/new.md"), /A name in the output path \(-o\) could not be found in its folder as it was given/, {
+    realPath: async () => `${at("docs")}${path.sep}.`
+  });
+});
+
+test("a folder that cannot be listed: a new file keeps its folder's name as given, an existing file is refused", { skip: process.platform === "win32" }, async () => {
+  await mkdir(at("no-list/inner"), { recursive: true });
+  await writeFile(at("no-list/old.md"), "old");
+  await chmod(at("no-list"), 0o300); // may be passed through and written to, not listed
+  try {
+    assert.equal(await resolveOutputFile(at("no-list/inner/new.md")), at("no-list/inner/new.md"));
+    assert.equal(await resolveOutputFile(at("no-list/new.md")), at("no-list/new.md"));
+    await refused(at("no-list/.new.md"), /hidden/);
+    await refused(at("no-list/old.md"), /was not found or cannot be accessed/);
+  } finally {
+    await chmod(at("no-list"), 0o700);
+  }
 });
 
 test("judges a link by where it leads", async () => {

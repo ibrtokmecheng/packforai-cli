@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
-import { lstat, open, readdir, readlink, realpath } from "node:fs/promises";
+import { lstat, open, readlink, realpath } from "node:fs/promises";
 import path from "node:path";
-import { homeFolder, isWindowsNetworkPath, LEAVE_TO_USER, placeProblem } from "./local-file.js";
+import { homeFolder, isWindowsNetworkPath, LEAVE_TO_USER, listedName, NameNotListedError, placeProblem, underListedNames } from "./local-file.js";
 
 /** An output file (-o) this tool refuses to write. The message is safe to print. */
 export class OutputRejectedError extends Error {}
@@ -14,9 +14,13 @@ const MAX_LINKS = 40;
  * document that is read (`placeProblem`). It applies to the real file and to every link on the way to it: writing
  * through a link changes what the link's own name gives, so `~/.zshrc` is refused even when it is a link to a file in
  * an ordinary folder. Meant to run before the document is read or uploaded, so a refusal costs nothing.
- * `allowedDirs` is the raw PACKFORAI_ALLOWED_DIRS value; unset or blank means no folder list.
+ * `allowedDirs` is the raw PACKFORAI_ALLOWED_DIRS value; unset or blank means no folder list. `realPath` is the
+ * system's own, except in tests.
  */
-export async function resolveOutputFile(output, { allowedDirs, home = homeFolder(), platform = process.platform } = {}) {
+export async function resolveOutputFile(
+  output,
+  { allowedDirs, home = homeFolder(), platform = process.platform, realPath = realpath } = {}
+) {
   if (isWindowsNetworkPath(output, platform)) {
     throw new OutputRejectedError(
       "Network paths are not written to. For the output file (-o), use a mapped drive letter instead, such as Z:\\report.md."
@@ -26,8 +30,8 @@ export async function resolveOutputFile(output, { allowedDirs, home = homeFolder
   // folder name into a file name.
   if (["", ".", ".."].includes(output.split(platform === "win32" ? /[\\/]/ : "/").at(-1))) throw isFolder();
 
-  const { target, links } = await outputPath(output, platform);
-  const options = { allowedDirs, home, platform };
+  const { target, links } = await outputPath(output, platform, realPath);
+  const options = { allowedDirs, home, platform, realPath };
   let problem = await placeProblem(target, options);
   let subject = "is";
   for (const link of problem ? [] : links) {
@@ -67,12 +71,12 @@ export async function resolveOutputFile(output, { allowedDirs, home = homeFolder
  * Where `output` leads: the file to write (`target`) and every link passed on the way to it (`links`), each under the
  * names its folders list. Refuses a path that names a folder or leads nowhere that can be checked.
  */
-export async function outputPath(output, platform = process.platform) {
+export async function outputPath(output, platform = process.platform, realPath = realpath) {
   const { file, exists, links, folder } = await followLinks(path.resolve(output), platform);
   if (folder) throw isFolder();
-  const target = exists ? await underListedName(file) : await atRealFolder(file);
+  const target = exists ? await underListedName(file, realPath) : await atListedFolder(file, realPath);
   const listed = [];
-  for (const link of links) listed.push(await underListedName(link));
+  for (const link of links) listed.push(await underListedName(link, realPath));
   return { target, links: listed };
 }
 
@@ -175,39 +179,30 @@ async function followLinks(file, platform) {
 // name, a name with characters the file system skips. The place rule has to see the listed names, or a folder such as
 // `Library` and a file such as `.zshrc` could be named past it. These two give a path under those names.
 
-// For a file that does not exist yet: its folder under the folder's real name.
-async function atRealFolder(file) {
+// For a file that does not exist yet: its folder under its real path, every part of it as its own folder lists it.
+async function atListedFolder(file, realPath) {
   try {
-    return path.join(await realpath(path.dirname(file)), path.basename(file));
-  } catch {
-    throw folderNotFound();
+    return path.join(await underListedNames(await realPath(path.dirname(file))), path.basename(file));
+  } catch (error) {
+    throw error instanceof NameNotListedError ? nameNotListed() : folderNotFound();
   }
 }
 
 // For a file or a link that exists (the link itself, not what it leads to): also its own name as its folder lists it.
-async function underListedName(entry) {
-  const inFolder = await atRealFolder(entry);
+// Its folder has to be one that can be listed.
+async function underListedName(entry, realPath) {
+  const inFolder = await atListedFolder(entry, realPath);
   try {
     return path.join(path.dirname(inFolder), await listedName(path.dirname(inFolder), path.basename(inFolder)));
   } catch (error) {
-    if (error instanceof OutputRejectedError) throw error;
-    throw folderNotFound();
+    throw error instanceof NameNotListedError ? nameNotListed() : folderNotFound();
   }
 }
 
-/** The name under which `folder` lists the entry that `name` opens there. */
-export async function listedName(folder, name) {
-  const names = await readdir(folder);
-  if (names.includes(name)) return name;
-  // Listed under another name: found by what it is, not by what it is called.
-  const wanted = await lstat(path.join(folder, name), { bigint: true });
-  for (const other of wanted.ino ? names : []) {
-    const stats = await lstat(path.join(folder, other), { bigint: true }).catch(() => null);
-    if (stats && stats.ino === wanted.ino && stats.dev === wanted.dev) return other;
-  }
-  throw new OutputRejectedError(
-    "The output file (-o) could not be found in its folder under the name that was given, so it could not be checked " +
-      "and nothing was converted or written. Give the name exactly as the folder lists it."
+function nameNotListed() {
+  return new OutputRejectedError(
+    "A name in the output path (-o) could not be found in its folder as it was given, so the path could not be checked " +
+      "and nothing was converted or written. Give every name exactly as its folder lists it."
   );
 }
 
